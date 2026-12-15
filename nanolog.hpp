@@ -2,18 +2,19 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <format>
-#include <fstream>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -33,11 +34,82 @@ namespace detail {
 
 inline constexpr size_t kCacheLineSize = 64;
 
-constexpr const char *get_file_name(const char *path) {
-    if (!path) return nullptr;
+consteval const char *extract_file_name(const char *path) {
+    if (!path) return "";
     std::string_view sv(path);
     auto pos = sv.find_last_of("\\/");
     return (pos == std::string_view::npos) ? path : path + pos + 1;
+}
+
+struct LogSite {
+    const char *file;
+    const char *func;
+    uint32_t line;
+    LogLevel level;
+};
+
+struct LogHeader {
+    int64_t ts_ns;
+    const LogSite *site;
+};
+static_assert(sizeof(LogHeader) <= MAX_LOG_LINE_SIZE, "MAX_LOG_LINE_SIZE is too small for log header");
+
+class TimestampCache {
+   public:
+    TimestampCache() : m_tz(std::chrono::current_zone()) {}
+
+    void append(std::string &out, int64_t ts_ns) {
+        int64_t sec = ts_ns / 1'000'000'000LL;
+        int64_t nsec = ts_ns % 1'000'000'000LL;
+        if (nsec < 0) {
+            --sec;
+            nsec += 1'000'000'000LL;
+        }
+
+        if (!m_has_cached || sec != m_cached_sec) [[unlikely]] {
+            update_cache(sec);
+        }
+
+        // "[YYYY-MM-DD HH:MM:SS." (21 chars) + 9 digits + ']' = 31 chars
+        const size_t old_size = out.size();
+        out.resize(old_size + 31);
+        char *dst = out.data() + old_size;
+        std::memcpy(dst, m_prefix, 21);
+        dst += 21;
+
+        uint32_t ns = static_cast<uint32_t>(nsec);
+        for (int i = 8; i >= 0; --i) {
+            dst[i] = static_cast<char>('0' + (ns % 10));
+            ns /= 10;
+        }
+        dst[9] = ']';
+    }
+
+   private:
+    void update_cache(int64_t sec) {
+        const auto tp = std::chrono::sys_seconds{std::chrono::seconds{sec}};
+        const std::chrono::zoned_time zt{m_tz, tp};
+        auto it = std::format_to(m_prefix, "[{:%F %T}.", zt);
+        if (it - m_prefix != 21) {
+            std::memcpy(m_prefix, "[0000-00-00 00:00:00.", 21);
+        }
+        m_cached_sec = sec;
+        m_has_cached = true;
+    }
+
+    const std::chrono::time_zone *m_tz = nullptr;
+    int64_t m_cached_sec = 0;
+    char m_prefix[32]{};
+    bool m_has_cached = false;
+};
+
+template <typename T>
+inline void append_arithmetic(std::string &out, T val) {
+    char tmp[64];
+    auto [ptr, ec] = std::to_chars(tmp, tmp + sizeof(tmp), val);
+    if (ec == std::errc{}) {
+        out.append(tmp, static_cast<size_t>(ptr - tmp));
+    }
 }
 
 template <typename T, typename Header>
@@ -60,23 +132,26 @@ class SPSCVarQueueHeap {
             blk_cnt = 2;
         }
 
-        size_t alloc_size = static_cast<size_t>(blk_cnt) * sizeof(MsgHeader);
+        const size_t alloc_size = static_cast<size_t>(blk_cnt) * sizeof(MsgHeader);
         blk = static_cast<MsgHeader *>(::operator new(alloc_size, std::align_val_t(kCacheLineSize)));
-        std::memset(blk, 0, alloc_size);
+        // 仅初始化首个哨兵块，按需分页并配合 push 前置清零保证安全
+        blk[0].size = 0;
 
         p.free_write_cnt_cache = blk_cnt;
         p.write_idx_cache = 0;
         p.pending_size = 0;
         p.pending_blk_sz = 0;
         c.read_idx_cache = 0;
-
-        p_shared.write_idx.store(0, std::memory_order_relaxed);
         c_shared.read_idx.store(0, std::memory_order_relaxed);
+
+        std::ostringstream oss;
+        oss << std::this_thread::get_id();
+        m_tid_str = oss.str();
     }
 
     ~SPSCVarQueueHeap() {
         if (blk) {
-            ::operator delete(blk, std::align_val_t(kCacheLineSize));
+            ::operator delete(blk, static_cast<size_t>(blk_cnt) * sizeof(MsgHeader), std::align_val_t(kCacheLineSize));
         }
     }
 
@@ -133,7 +208,6 @@ class SPSCVarQueueHeap {
 
         p.write_idx_cache = (next_idx == blk_cnt) ? 0 : next_idx;
         p.free_write_cnt_cache -= p.pending_blk_sz;
-        p_shared.write_idx.store(p.write_idx_cache, std::memory_order_release);
     }
 
     [[nodiscard]] MsgHeader *front() {
@@ -148,14 +222,21 @@ class SPSCVarQueueHeap {
         return &blk[c.read_idx_cache];
     }
 
-    void pop() {
+    void pop_relaxed() {
         uint32_t s = std::atomic_ref<uint32_t>(blk[c.read_idx_cache].size).load(std::memory_order_relaxed);
         uint32_t blk_sz = (s + BLK_SIZE - 1) / BLK_SIZE;
 
         c.read_idx_cache += blk_sz;
         if (c.read_idx_cache >= blk_cnt) c.read_idx_cache = 0;
+    }
 
+    void commit_read() {
         c_shared.read_idx.store(c.read_idx_cache, std::memory_order_release);
+    }
+
+    void pop() {
+        pop_relaxed();
+        commit_read();
     }
 
     template <MsgWriter<MsgHeader> Writer>
@@ -178,14 +259,12 @@ class SPSCVarQueueHeap {
 
     void mark_detached() { m_detached.store(true, std::memory_order_release); }
     bool is_detached() const { return m_detached.load(std::memory_order_acquire); }
+    const std::string &tid_str() const { return m_tid_str; }
 
    private:
     MsgHeader *blk = nullptr;
     uint32_t blk_cnt = 0;
-
-    struct alignas(kCacheLineSize) {
-        std::atomic<uint32_t> write_idx{0};
-    } p_shared;
+    std::string m_tid_str;
 
     struct {
         uint32_t write_idx_cache = 0;
@@ -225,20 +304,13 @@ class NanoLogLine {
                                       const void *,
                                       const char *>;
 
-    static constexpr size_t kHeaderSize =
-        sizeof(int64_t) + sizeof(std::thread::id) + sizeof(const char *) + sizeof(const char *) + sizeof(uint32_t) + sizeof(LogLevel);
-    static_assert(kHeaderSize <= MAX_LOG_LINE_SIZE, "MAX_LOG_LINE_SIZE is too small for log header");
-
-    NanoLogLine(LogLevel level, const char *file, const char *func, uint32_t line) : m_bytes_used(0) {
-        const int64_t ts_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                  std::chrono::system_clock::now().time_since_epoch())
-                                  .count();
-        encode_raw(ts_ns,
-                   std::this_thread::get_id(),
-                   detail::get_file_name(file),
-                   func,
-                   line,
-                   level);
+    explicit NanoLogLine(const detail::LogSite *site) : m_bytes_used(sizeof(detail::LogHeader)) {
+        const detail::LogHeader hdr{
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count(),
+            site};
+        std::memcpy(m_stack_buffer, &hdr, sizeof(hdr));
     }
 
     NanoLogLine(const NanoLogLine &) = delete;
@@ -331,33 +403,43 @@ class NanoLogLine {
     const char *buffer() const { return m_stack_buffer; }
     size_t bytes_used() const { return m_bytes_used; }
 
-    static void stringify(std::ostream &os, const char *start, size_t len) {
-        if (!start || len < kHeaderSize) return;
-        const char *b = start;
+    static void format_to(std::string &out,
+                          detail::TimestampCache &ts_cache,
+                          std::string_view tid_str,
+                          const char *start,
+                          size_t len) {
+        if (!start || len < sizeof(detail::LogHeader)) return;
+        detail::LogHeader hdr{};
+        std::memcpy(&hdr, start, sizeof(hdr));
+        const char *b = start + sizeof(hdr);
         const char *end = start + len;
 
-        auto ts_ns = decode_raw<int64_t>(b);
-        auto tid = decode_raw<std::thread::id>(b);
-        auto file = decode_raw<const char *>(b);
-        auto func = decode_raw<const char *>(b);
-        auto line = decode_raw<uint32_t>(b);
-        auto level = decode_raw<LogLevel>(b);
-
-        auto tp = std::chrono::sys_time<std::chrono::nanoseconds>{std::chrono::nanoseconds{ts_ns}};
-        auto formatted_local_tp = std::format("[{:%F %T}]", std::chrono::zoned_time{std::chrono::current_zone(), tp});
+        ts_cache.append(out, hdr.ts_ns);
 
         static constexpr const char *level_strs[] = {"INFO", "WARN", "CRIT"};
-        const size_t lvl_idx = static_cast<size_t>(level);
+        const size_t lvl_idx = hdr.site ? static_cast<size_t>(hdr.site->level) : 99;
         const char *lvl_str = (lvl_idx < std::size(level_strs)) ? level_strs[lvl_idx] : "UNKN";
+        const char *file = (hdr.site && hdr.site->file) ? hdr.site->file : "?";
+        const char *func = (hdr.site && hdr.site->func) ? hdr.site->func : "?";
+        const uint32_t line = hdr.site ? hdr.site->line : 0;
 
-        os << formatted_local_tp << '[' << lvl_str << "][" << tid << "]["
-           << (file ? file : "?") << ':' << (func ? func : "?") << ':' << line << "] ";
+        out.push_back('[');
+        out.append(lvl_str);
+        out.append("][", 2);
+        out.append(tid_str);
+        out.append("][", 2);
+        out.append(file);
+        out.push_back(':');
+        out.append(func);
+        out.push_back(':');
+        detail::append_arithmetic(out, line);
+        out.append("] ", 2);
 
         while (b < end) {
-            uint8_t id = static_cast<uint8_t>(*b++);
-            b = dispatch_decode(id, b, end, os);
+            const uint8_t id = static_cast<uint8_t>(*b++);
+            b = dispatch_decode(id, b, end, out);
         }
-        os << '\n';
+        out.push_back('\n');
     }
 
    private:
@@ -373,11 +455,6 @@ class NanoLogLine {
         }(std::make_index_sequence<std::tuple_size_v<SupportedTypes>>{});
         static_assert(id < std::tuple_size_v<SupportedTypes>, "Unsupported type in NanoLogLine");
         return id;
-    }
-
-    template <typename... Args>
-    void encode_raw(Args... args) {
-        ((has_space(sizeof(Args)) ? (std::memcpy(curr(), &args, sizeof(Args)), m_bytes_used += sizeof(Args)) : 0), ...);
     }
 
     template <typename T>
@@ -426,16 +503,8 @@ class NanoLogLine {
     bool has_space(size_t size) const { return m_bytes_used + size <= MAX_LOG_LINE_SIZE; }
     char *curr() { return &m_stack_buffer[m_bytes_used]; }
 
-    template <typename T>
-    static T decode_raw(const char *&p) {
-        T val;
-        std::memcpy(&val, p, sizeof(T));
-        p += sizeof(T);
-        return val;
-    }
-
     template <size_t I>
-    static const char *decode_element(const char *p, const char *end, std::ostream &s) {
+    static const char *decode_element(const char *p, const char *end, std::string &out) {
         using T = std::tuple_element_t<I, SupportedTypes>;
         if constexpr (std::is_same_v<T, const char *>) {
             if (static_cast<size_t>(end - p) < sizeof(uint16_t)) return end;
@@ -444,34 +513,53 @@ class NanoLogLine {
             p += sizeof(uint16_t);
             const size_t avail = static_cast<size_t>(end - p);
             const size_t n = std::min<size_t>(slen, avail);
-            s.write(p, static_cast<std::streamsize>(n)) << ' ';
+            out.append(p, n);
+            out.push_back(' ');
             return p + n;
         } else {
             if (static_cast<size_t>(end - p) < sizeof(T)) return end;
             T val;
             std::memcpy(&val, p, sizeof(T));
             if constexpr (std::is_same_v<T, bool>) {
-                s << (val ? "true " : "false ");
+                out.append(val ? "true " : "false ");
+            } else if constexpr (std::is_same_v<T, char>) {
+                out.push_back(val);
+                out.push_back(' ');
+            } else if constexpr (std::is_same_v<T, const void *>) {
+                if (!val) {
+                    out.append("0x0 ", 4);
+                } else {
+                    out.append("0x", 2);
+                    char tmp[32];
+                    auto [ptr, ec] = std::to_chars(tmp, tmp + sizeof(tmp), reinterpret_cast<uintptr_t>(val), 16);
+                    if (ec == std::errc{}) {
+                        out.append(tmp, static_cast<size_t>(ptr - tmp));
+                    }
+                    out.push_back(' ');
+                }
             } else {
-                s << std::format("{} ", val);
+                detail::append_arithmetic(out, val);
+                out.push_back(' ');
             }
             return p + sizeof(T);
         }
     }
 
-    static const char *dispatch_decode(uint8_t id, const char *b, const char *end, std::ostream &os) {
-        using DecodeFunc = const char *(*)(const char *, const char *, std::ostream &);
+    static const char *dispatch_decode(uint8_t id, const char *b, const char *end, std::string &out) {
+        using DecodeFunc = const char *(*)(const char *, const char *, std::string &);
         static constexpr auto table = []<size_t... I>(std::index_sequence<I...>) {
             return std::array<DecodeFunc, sizeof...(I)>{&decode_element<I>...};
         }(std::make_index_sequence<std::tuple_size_v<SupportedTypes>>{});
         if (id >= table.size()) return end;
-        return table[id](b, end, os);
+        return table[id](b, end, out);
     }
 };
 
 // --- 文件/控制台写入器 ---
 class FileWriter {
    public:
+    static constexpr size_t kBatchBufSize = 64 * 1024;
+
     FileWriter(std::string log_dir, std::string log_name, uint32_t roll_mb, uint32_t max_files)
         : m_roll_size(static_cast<size_t>(roll_mb) * 1024 * 1024),
           m_max_files(max_files == 0 ? 1 : max_files),
@@ -480,41 +568,75 @@ class FileWriter {
         if (!m_base_path.parent_path().empty()) {
             std::filesystem::create_directories(m_base_path.parent_path());
         }
+        m_buf.reserve(kBatchBufSize + 1024);
         roll_file();
     }
 
-    FileWriter() : m_roll_size(0), m_max_files(0), m_is_console(true) {
-        m_os = &std::cout;
+    FileWriter() : m_is_console(true), m_fp(stdout) {
+        m_buf.reserve(kBatchBufSize + 1024);
     }
 
-    void write(const char *data, size_t size) {
-        if (!m_os) return;
-        NanoLogLine::stringify(*m_os, data, size);
-        if (!m_is_console && m_ofs) {
-            const auto pos = m_ofs->tellp();
-            if (pos != std::ofstream::pos_type(-1)) {
-                m_written = static_cast<size_t>(pos);
-            }
-            if (m_written >= m_roll_size) {
-                roll_file();
-            }
+    ~FileWriter() {
+        flush();
+        close_file();
+    }
+
+    FileWriter(const FileWriter &) = delete;
+    FileWriter &operator=(const FileWriter &) = delete;
+
+    void write(std::string_view tid_str, const char *data, size_t size) {
+        NanoLogLine::format_to(m_buf, m_ts_cache, tid_str, data, size);
+        if (m_is_console) {
+            if (m_buf.size() >= kBatchBufSize) drain_buf();
+            return;
+        }
+        if (m_written + m_buf.size() >= m_roll_size) {
+            drain_buf();
+            roll_file();
+        } else if (m_buf.size() >= kBatchBufSize) {
+            drain_buf();
         }
     }
 
     void flush() {
-        if (m_os) m_os->flush();
+        drain_buf();
+        if (m_fp) {
+            std::fflush(m_fp);
+        }
     }
 
    private:
-    void roll_file() {
-        if (m_ofs && m_ofs->is_open()) {
-            m_ofs->flush();
-            m_ofs->close();
+    static std::FILE *open_file(const std::filesystem::path &p) {
+#ifdef _WIN32
+        return _wfopen(p.c_str(), L"wb");
+#else
+        return std::fopen(p.c_str(), "wb");
+#endif
+    }
+
+    void close_file() {
+        if (!m_is_console && m_fp) {
+            std::fclose(m_fp);
+            m_fp = nullptr;
         }
+    }
+
+    void drain_buf() {
+        if (m_buf.empty() || !m_fp) return;
+        const size_t n = std::fwrite(m_buf.data(), 1, m_buf.size(), m_fp);
+        if (!m_is_console) {
+            m_written += n;
+        }
+        m_buf.clear();
+    }
+
+    void roll_file() {
+        drain_buf();
+        close_file();
         m_file_num = (m_file_num % m_max_files) + 1;
-        std::string path = m_base_path.string() + "." + std::to_string(m_file_num) + ".txt";
-        m_ofs = std::make_unique<std::ofstream>(path, std::ios::out | std::ios::trunc);
-        m_os = m_ofs.get();
+        std::filesystem::path path = m_base_path;
+        path += "." + std::to_string(m_file_num) + ".txt";
+        m_fp = open_file(path);
         m_written = 0;
     }
 
@@ -523,8 +645,9 @@ class FileWriter {
     size_t m_written = 0;
     std::filesystem::path m_base_path;
     bool m_is_console;
-    std::unique_ptr<std::ofstream> m_ofs;
-    std::ostream *m_os = nullptr;
+    std::FILE *m_fp = nullptr;
+    std::string m_buf;
+    detail::TimestampCache m_ts_cache;
 };
 
 using TLSSPSCQueue = detail::SPSCVarQueueHeap;
@@ -557,8 +680,11 @@ class NanoLogger {
     }
 
     void register_buf(std::shared_ptr<TLSSPSCQueue> q) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_queues.push_back(std::move(q));
+        {
+            std::lock_guard<std::mutex> lock(m_pending_mutex);
+            m_pending_queues.push_back(std::move(q));
+            m_has_pending.store(true, std::memory_order_release);
+        }
         notify_work();
     }
 
@@ -580,6 +706,16 @@ class NanoLogger {
 
    private:
     enum class State { READY, SHUTDOWN };
+
+    void sync_pending_queues() {
+        if (!m_has_pending.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lock(m_pending_mutex);
+        for (auto &q : m_pending_queues) {
+            m_local_queues.push_back(std::move(q));
+        }
+        m_pending_queues.clear();
+        m_has_pending.store(false, std::memory_order_release);
+    }
 
     void worker() {
         while (m_state.load(std::memory_order_acquire) == State::READY) {
@@ -604,46 +740,52 @@ class NanoLogger {
     }
 
     void poll(bool drain) {
+        static constexpr size_t kMaxBatchPerQueue = 256;
         bool did_work = false;
+        bool more = false;
         do {
+            sync_pending_queues();
             did_work = false;
-            std::vector<std::shared_ptr<TLSSPSCQueue>> snapshot;
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                snapshot = m_queues;
-            }
+            more = false;
 
-            std::vector<std::shared_ptr<TLSSPSCQueue>> dead_empty;
-            for (auto &q : snapshot) {
+            for (size_t i = 0; i < m_local_queues.size();) {
+                auto &q = m_local_queues[i];
                 const bool dead = q->is_detached();
+                size_t count = 0;
                 while (auto *header = q->front()) {
                     did_work = true;
                     const char *data = reinterpret_cast<const char *>(header) + sizeof(TLSSPSCQueue::MsgHeader);
-                    m_writer.write(data, header->size - sizeof(TLSSPSCQueue::MsgHeader));
-                    q->pop();
+                    m_writer.write(q->tid_str(), data, header->size - sizeof(TLSSPSCQueue::MsgHeader));
+                    q->pop_relaxed();
+                    if (!drain && ++count >= kMaxBatchPerQueue) {
+                        more = true;
+                        break;
+                    }
                 }
-                if (dead && q->front() == nullptr) {
-                    dead_empty.push_back(q);
+                if (count > 0) {
+                    q->commit_read();
                 }
-            }
 
-            if (!dead_empty.empty()) {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                for (const auto &q : dead_empty) {
-                    std::erase(m_queues, q);
+                if (dead && q->front() == nullptr) {
+                    m_local_queues[i] = std::move(m_local_queues.back());
+                    m_local_queues.pop_back();
+                } else {
+                    ++i;
                 }
             }
 
             if (did_work) {
                 m_writer.flush();
             }
-        } while (drain && did_work);
+        } while ((more && m_state.load(std::memory_order_acquire) == State::READY) || (drain && did_work));
     }
 
     std::atomic<State> m_state;
     FileWriter m_writer;
-    std::mutex m_mutex;
-    std::vector<std::shared_ptr<TLSSPSCQueue>> m_queues;
+    std::mutex m_pending_mutex;
+    std::vector<std::shared_ptr<TLSSPSCQueue>> m_pending_queues;
+    std::vector<std::shared_ptr<TLSSPSCQueue>> m_local_queues;
+    std::atomic<bool> m_has_pending{false};
     std::once_flag m_stop_once;
     alignas(detail::kCacheLineSize) std::atomic<bool> m_has_work{false};
     alignas(detail::kCacheLineSize) std::atomic<uint64_t> m_flush_req{0};
@@ -807,8 +949,16 @@ inline LifetimeGuard g_lifetime_guard;
 
 }  // namespace nanolog
 
-#define NANO_LOG(LEVEL) \
-    !nanolog::is_logged(LEVEL) ? (void)0 : nanolog::LogVoidify() & nanolog::NanoLogLine(LEVEL, __FILE__, __func__, __LINE__)
+#define NANO_LOG(LEVEL)                                                                  \
+    !nanolog::is_logged(LEVEL) ? (void)0                                                 \
+                               : nanolog::LogVoidify() &                                 \
+                                     nanolog::NanoLogLine([](const char *nanolog_fn) {   \
+                                         static constexpr const char *nanolog_f =        \
+                                             nanolog::detail::extract_file_name(__FILE__); \
+                                         static const nanolog::detail::LogSite site{     \
+                                             nanolog_f, nanolog_fn, static_cast<uint32_t>(__LINE__), (LEVEL)}; \
+                                         return &site;                                   \
+                                     }(__func__))
 #define LOG_INFO NANO_LOG(nanolog::LogLevel::INFO)
 #define LOG_WARN NANO_LOG(nanolog::LogLevel::WARN)
 #define LOG_CRIT NANO_LOG(nanolog::LogLevel::CRIT)

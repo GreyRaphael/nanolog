@@ -1,5 +1,6 @@
 #include "nanolog.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -180,6 +181,81 @@ void test_roll_real_bytes() {
     std::cout << "test_roll_real_bytes pass! roll.1.txt=" << sz1 << " bytes\n";
 }
 
+void test_timestamp_and_float_format() {
+    TempDirGuard guard("nanolog_test_fmt");
+    nanolog::initialize(guard.dir.string(), "fmt", 10, 3, 1);
+
+    LOG_INFO << "fp_check" << (10.1 * 31299) << 0.1f << 1e-9 << 123456.789;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    LOG_WARN << "next_sec";
+    nanolog::shutdown();
+
+    std::string content = read_all(guard.dir / "fmt.1.txt");
+    TEST_CHECK(count_lines(content) == 2);
+    // 验证 [YYYY-MM-DD HH:MM:SS.nnnnnnnnn] 格式前缀
+    auto pos1 = content.find(']');
+    TEST_CHECK(pos1 == 30);
+    TEST_CHECK(content[0] == '[' && content[5] == '-' && content[8] == '-' && content[11] == ' ');
+    TEST_CHECK(content[14] == ':' && content[17] == ':' && content[20] == '.');
+    TEST_CHECK(content.find("[INFO][") != std::string::npos);
+    TEST_CHECK(content.find("nanolog_test.cpp:test_timestamp_and_float_format:") != std::string::npos);
+    TEST_CHECK(content.find("fp_check 316119.89999999997 0.1 1e-09 123456.789") != std::string::npos);
+
+    auto line2_pos = content.find('\n') + 1;
+    TEST_CHECK(content.find("[WARN][", line2_pos) != std::string::npos);
+    TEST_CHECK(content.find("next_sec", line2_pos) != std::string::npos);
+    std::cout << "test_timestamp_and_float_format pass!\n";
+}
+
+void bench_throughput_and_latency() {
+    TempDirGuard guard("nanolog_test_bench");
+    nanolog::initialize(guard.dir.string(), "bench", 64, 4, 16);
+
+    // 单线程前端热路径延迟（预热后测量）
+    for (int i = 0; i < 1000; ++i) {
+        LOG_INFO << "warmup" << i;
+    }
+    nanolog::flush();
+
+    constexpr int kSingleCount = 200'000;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kSingleCount; ++i) {
+        LOG_INFO << "hello" << i << "world" << 10.1 * i << 'x';
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    nanolog::flush();
+    auto t2 = std::chrono::steady_clock::now();
+
+    double frontend_ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()) / kSingleCount;
+    double e2e_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(t2 - t0).count()) / 1000.0;
+    std::cout << "[bench 1T] " << kSingleCount << " msgs: frontend=" << frontend_ns
+              << " ns/msg, e2e=" << e2e_ms << " ms (" << (kSingleCount / (e2e_ms / 1000.0)) << " msgs/s)\n";
+
+    // 4 线程并发压测
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 100'000;
+    auto m0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> ths;
+    ths.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        ths.emplace_back([t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                LOG_INFO << "mt" << t << "idx" << i << 3.14 * i;
+            }
+        });
+    }
+    for (auto& th : ths) th.join();
+    auto m1 = std::chrono::steady_clock::now();
+    nanolog::shutdown();
+    auto m2 = std::chrono::steady_clock::now();
+
+    TEST_CHECK(nanolog::dropped_count() == 0);
+    double mt_front_ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(m1 - m0).count()) / (kThreads * kPerThread);
+    double mt_e2e_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(m2 - m0).count()) / 1000.0;
+    std::cout << "[bench 4T] " << (kThreads * kPerThread) << " msgs: frontend_amortized=" << mt_front_ns
+              << " ns/msg, e2e=" << mt_e2e_ms << " ms\n";
+}
+
 }  // namespace
 
 int main() {
@@ -187,5 +263,7 @@ int main() {
     test_reinit_levels_and_max_files_zero();
     test_short_lived_threads_no_loss();
     test_roll_real_bytes();
-    std::cout << "all P0 nanolog tests pass!\n";
+    test_timestamp_and_float_format();
+    bench_throughput_and_latency();
+    std::cout << "all P1 nanolog tests pass!\n";
 }

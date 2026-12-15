@@ -97,7 +97,6 @@ class SPSCVarQueueStack {
         // 3. 更新索引
         p.write_idx_cache = (next_idx == BLK_CNT) ? 0 : next_idx;
         p.free_write_cnt_cache -= p.pending_blk_sz;
-        p_shared.write_idx.store(p.write_idx_cache, std::memory_order_release);
     }
 
     /**
@@ -153,11 +152,7 @@ class SPSCVarQueueStack {
     // 1. 缓冲区
     alignas(CacheLine) MsgHeader blk[BLK_CNT];
 
-    // 2. 生产者私有数据（独占 CacheLine）
-    struct alignas(CacheLine) {
-        std::atomic<uint32_t> write_idx{0};  // 虽然是原子的，但主要由生产者写
-    } p_shared;
-
+    // 2. 生产者私有数据
     struct {
         uint32_t write_idx_cache = 0;
         uint32_t free_write_cnt_cache = BLK_CNT;
@@ -206,9 +201,8 @@ class SPSCVarQueueHeap {
         size_t alloc_size = blk_cnt * sizeof(MsgHeader);
         blk = static_cast<MsgHeader*>(::operator new(alloc_size, std::align_val_t(CacheLine)));
 
-        // 2. 关键：必须清零内存！
-        // 消费者依赖 header.size == 0 判断无数据
-        std::memset(blk, 0, alloc_size);
+        // 2. 仅初始化首个哨兵块（其余由按需分页及 push 前置清零保证）
+        blk[0].size = 0;
 
         // 3. 初始化生产者缓存
         p.free_write_cnt_cache = blk_cnt;
@@ -220,14 +214,13 @@ class SPSCVarQueueHeap {
         c.read_idx_cache = 0;
 
         // 5. 初始化共享原子变量
-        p_shared.write_idx.store(0, std::memory_order_relaxed);
         c_shared.read_idx.store(0, std::memory_order_relaxed);
     }
 
     // 析构函数释放内存
     ~SPSCVarQueueHeap() {
         if (blk) {
-            ::operator delete(blk, std::align_val_t(CacheLine));
+            ::operator delete(blk, static_cast<size_t>(blk_cnt) * sizeof(MsgHeader), std::align_val_t(CacheLine));
         }
     }
 
@@ -303,7 +296,6 @@ class SPSCVarQueueHeap {
         // 3. 更新索引
         p.write_idx_cache = (next_idx == blk_cnt) ? 0 : next_idx;
         p.free_write_cnt_cache -= p.pending_blk_sz;
-        p_shared.write_idx.store(p.write_idx_cache, std::memory_order_release);
     }
 
     /**
@@ -362,11 +354,7 @@ class SPSCVarQueueHeap {
     MsgHeader* blk = nullptr;
     uint32_t blk_cnt = 0;
 
-    // 2. 生产者私有数据（独占 CacheLine）
-    struct alignas(CacheLine) {
-        std::atomic<uint32_t> write_idx{0};
-    } p_shared;
-
+    // 2. 生产者私有数据
     struct {
         uint32_t write_idx_cache = 0;
         uint32_t free_write_cnt_cache = 0;  // 初始化为 0，构造函数中赋值
