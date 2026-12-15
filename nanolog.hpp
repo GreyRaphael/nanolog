@@ -46,28 +46,23 @@ extern "C" long syscall(long, ...);
 #include <utility>
 #include <vector>
 
-#define NANOLOG_LEVEL_TRACE 0
-#define NANOLOG_LEVEL_DEBUG 1
-#define NANOLOG_LEVEL_INFO 2
-#define NANOLOG_LEVEL_WARN 3
-#define NANOLOG_LEVEL_ERROR 4
-#define NANOLOG_LEVEL_CRIT 5
-#define NANOLOG_LEVEL_OFF 6
+#define NANOLOG_LEVEL_DEBUG 0
+#define NANOLOG_LEVEL_INFO 1
+#define NANOLOG_LEVEL_WARN 2
+#define NANOLOG_LEVEL_ERR 3
+#define NANOLOG_LEVEL_OFF 4
 
 #ifndef NANOLOG_ACTIVE_LEVEL
-#define NANOLOG_ACTIVE_LEVEL NANOLOG_LEVEL_TRACE
+#define NANOLOG_ACTIVE_LEVEL NANOLOG_LEVEL_DEBUG
 #endif
 
 namespace nanolog {
 
 enum class LogLevel : uint8_t {
-    TRACE = NANOLOG_LEVEL_TRACE,
     DEBUG = NANOLOG_LEVEL_DEBUG,
     INFO = NANOLOG_LEVEL_INFO,
     WARN = NANOLOG_LEVEL_WARN,
-    ERR = NANOLOG_LEVEL_ERROR,
-    CRIT = NANOLOG_LEVEL_CRIT,
-    OFF = NANOLOG_LEVEL_OFF
+    ERR = NANOLOG_LEVEL_ERR
 };
 
 enum class OverflowPolicy : uint8_t { DROP, BLOCK };
@@ -118,20 +113,13 @@ class TimestampCache {
     TimestampCache() : m_tz(std::chrono::current_zone()) {}
 
     void append(std::string &out, int64_t ts_ns) {
-        int64_t sec = ts_ns / 1'000'000'000LL;
-        int64_t nsec = ts_ns % 1'000'000'000LL;
-        if (nsec < 0) {
-            --sec;
-            nsec += 1'000'000'000LL;
-        }
-        if (!m_has_cached || sec != m_cached_sec) [[unlikely]] {
-            update_cache(sec);
-        }
+        int64_t sec = 0;
+        uint32_t ns = split_ns(ts_ns, sec);
+        ensure_cached(sec);
 
         // "[YYYY-MM-DD HH:MM:SS." (21 chars) + 9 digits + ']' = 31 chars
         char ts[31];
         std::memcpy(ts, m_prefix, 21);
-        uint32_t ns = static_cast<uint32_t>(nsec);
         for (int i = 8; i >= 0; --i) {
             ts[21 + i] = static_cast<char>('0' + (ns % 10));
             ns /= 10;
@@ -140,7 +128,30 @@ class TimestampCache {
         out.append(ts, sizeof(ts));
     }
 
+    std::string_view date_for(int64_t ts_ns) {
+        int64_t sec = 0;
+        (void)split_ns(ts_ns, sec);
+        ensure_cached(sec);
+        return std::string_view(m_prefix + 1, 10);
+    }
+
    private:
+    static uint32_t split_ns(int64_t ts_ns, int64_t &sec) {
+        sec = ts_ns / 1'000'000'000LL;
+        int64_t nsec = ts_ns % 1'000'000'000LL;
+        if (nsec < 0) {
+            --sec;
+            nsec += 1'000'000'000LL;
+        }
+        return static_cast<uint32_t>(nsec);
+    }
+
+    void ensure_cached(int64_t sec) {
+        if (!m_has_cached || sec != m_cached_sec) [[unlikely]] {
+            update_cache(sec);
+        }
+    }
+
     void update_cache(int64_t sec) {
         const auto tp = std::chrono::sys_seconds{std::chrono::seconds{sec}};
         const std::chrono::zoned_time zt{m_tz, tp};
@@ -553,7 +564,7 @@ class NanoLogLine {
 
         ts_cache.append(out, hdr.ts_ns);
 
-        static constexpr const char *level_strs[] = {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "CRIT"};
+        static constexpr const char *level_strs[] = {"DEBUG", "INFO", "WARN", "ERR"};
         const size_t lvl_idx = hdr.site ? static_cast<size_t>(hdr.site->level) : 99;
         const char *lvl_str = (lvl_idx < std::size(level_strs)) ? level_strs[lvl_idx] : "UNKN";
         const char *file = (hdr.site && hdr.site->file) ? hdr.site->file : "?";
@@ -683,9 +694,9 @@ class FileWriter {
    public:
     static constexpr size_t kBatchBufSize = 64 * 1024;
 
-    FileWriter(std::string log_dir, std::string log_name, uint32_t roll_mb, uint32_t max_files)
+    FileWriter(std::string log_dir, std::string log_name, uint32_t roll_mb, uint32_t max_files_per_day)
         : m_roll_size(static_cast<size_t>(roll_mb == 0 ? 1 : roll_mb) * 1024 * 1024),
-          m_max_files(max_files == 0 ? 1 : max_files),
+          m_max_files_per_day(max_files_per_day == 0 ? 1 : max_files_per_day),
           m_base_path(std::filesystem::path(std::move(log_dir)) / std::move(log_name)),
           m_is_console(false) {
         if (!m_base_path.parent_path().empty()) {
@@ -693,6 +704,10 @@ class FileWriter {
             std::filesystem::create_directories(m_base_path.parent_path(), ec);
         }
         m_buf.reserve(kBatchBufSize + 1024);
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+        m_current_date.assign(m_ts_cache.date_for(now_ns));
         open_or_resume_file();
     }
 
@@ -710,6 +725,12 @@ class FileWriter {
 
     void write(std::string_view tid_str, const char *data, size_t size) {
         if (!m_fp) return;
+        if (!m_is_console && data && size >= sizeof(LogHeader)) {
+            LogHeader hdr{};
+            std::memcpy(&hdr, data, sizeof(hdr));
+            ensure_date_file(hdr.ts_ns);
+            if (!m_fp) return;
+        }
         NanoLogLine::format_to(m_buf, m_ts_cache, tid_str, data, size);
         commit_buf_line();
     }
@@ -719,6 +740,8 @@ class FileWriter {
         const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::system_clock::now().time_since_epoch())
                                    .count();
+        ensure_date_file(now_ns);
+        if (!m_fp) return;
         m_ts_cache.append(m_buf, now_ns);
         m_buf.append("[WARN][nanolog] dropped ");
         append_arithmetic(m_buf, delta);
@@ -736,6 +759,17 @@ class FileWriter {
     }
 
    private:
+    void ensure_date_file(int64_t ts_ns) {
+        if (m_is_console) return;
+        const std::string_view date = m_ts_cache.date_for(ts_ns);
+        if (date > m_current_date) [[unlikely]] {
+            drain_buf();
+            close_file();
+            m_current_date.assign(date);
+            open_or_resume_file();
+        }
+    }
+
     void commit_buf_line() {
         if (m_is_console) {
             if (m_buf.size() >= kBatchBufSize) drain_buf();
@@ -748,9 +782,10 @@ class FileWriter {
             drain_buf();
         }
     }
+
     std::filesystem::path file_path_for(uint32_t num) const {
         std::filesystem::path path = m_base_path;
-        path += "." + std::to_string(num) + ".txt";
+        path += "." + m_current_date + "." + std::to_string(num) + ".txt";
         return path;
     }
 
@@ -783,7 +818,7 @@ class FileWriter {
     void roll_file() {
         drain_buf();
         close_file();
-        m_file_num = (m_file_num % m_max_files) + 1;
+        m_file_num = (m_file_num % m_max_files_per_day) + 1;
         m_fp = open_file(file_path_for(m_file_num), false);
         m_written = 0;
     }
@@ -794,7 +829,7 @@ class FileWriter {
         size_t best_size = 0;
         std::filesystem::file_time_type best_mtime{};
 
-        for (uint32_t i = 1; i <= m_max_files; ++i) {
+        for (uint32_t i = 1; i <= m_max_files_per_day; ++i) {
             const auto p = file_path_for(i);
             std::error_code ec;
             if (!std::filesystem::is_regular_file(p, ec)) continue;
@@ -819,6 +854,7 @@ class FileWriter {
         }
 
         if (!found) {
+            m_file_num = 0;
             roll_file();
             return;
         }
@@ -832,9 +868,10 @@ class FileWriter {
     }
 
     size_t m_roll_size = 0;
-    uint32_t m_max_files = 0, m_file_num = 0;
+    uint32_t m_max_files_per_day = 0, m_file_num = 0;
     size_t m_written = 0;
     std::filesystem::path m_base_path;
+    std::string m_current_date;
     bool m_is_console;
     std::FILE *m_fp = nullptr;
     std::string m_buf;
@@ -843,10 +880,10 @@ class FileWriter {
 
 class NanoLogger {
    public:
-    NanoLogger(std::string dir, std::string name, uint32_t roll_mb, uint32_t max_files,
+    NanoLogger(std::string dir, std::string name, uint32_t roll_mb, uint32_t max_files_per_day,
                std::atomic<uint64_t> *dropped_counter = nullptr)
         : m_state(State::READY),
-          m_writer(std::move(dir), std::move(name), roll_mb, max_files),
+          m_writer(std::move(dir), std::move(name), roll_mb, max_files_per_day),
           m_dropped_counter(dropped_counter),
           m_thread(&NanoLogger::worker, this) {}
 
@@ -1220,10 +1257,11 @@ struct LogVoidify {
 
 }  // namespace detail
 
-inline void initialize(std::string dir, std::string name, uint32_t roll_mb, uint32_t max_files, uint32_t queue_mb = 16) {
+inline void initialize(std::string dir, std::string name, uint32_t roll_mb, uint32_t max_files_per_day,
+                       uint32_t queue_mb = 16) {
     detail::reinit_logger(queue_mb, [&] {
         return std::make_shared<detail::NanoLogger>(
-            std::move(dir), std::move(name), roll_mb, max_files, &detail::g_state.dropped_count);
+            std::move(dir), std::move(name), roll_mb, max_files_per_day, &detail::g_state.dropped_count);
     });
 }
 
@@ -1278,9 +1316,7 @@ inline void set_log_level(LogLevel level) {
 }
 
 inline bool is_logged(LogLevel level) {
-    const auto lvl = static_cast<uint8_t>(level);
-    return lvl < static_cast<uint8_t>(LogLevel::OFF) &&
-           lvl >= detail::g_state.effective_level.load(std::memory_order_relaxed);
+    return static_cast<uint8_t>(level) >= detail::g_state.effective_level.load(std::memory_order_relaxed);
 }
 
 namespace detail {
@@ -1334,14 +1370,6 @@ inline LifetimeGuard g_lifetime_guard;
 #define NANO_LOG_DISABLED true ? (void)0 : nanolog::detail::LogVoidify() & nanolog::detail::NullLogLine()
 #endif
 
-#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_TRACE
-#define LOG_TRACE NANO_LOG(nanolog::LogLevel::TRACE)
-#define LOG_TRACE_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::TRACE, FMT __VA_OPT__(, ) __VA_ARGS__)
-#else
-#define LOG_TRACE NANO_LOG_DISABLED
-#define LOG_TRACE_FMT(FMT, ...) ((void)0)
-#endif
-
 #if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_DEBUG
 #define LOG_DEBUG NANO_LOG(nanolog::LogLevel::DEBUG)
 #define LOG_DEBUG_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::DEBUG, FMT __VA_OPT__(, ) __VA_ARGS__)
@@ -1366,20 +1394,12 @@ inline LifetimeGuard g_lifetime_guard;
 #define LOG_WARN_FMT(FMT, ...) ((void)0)
 #endif
 
-#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_ERROR
-#define LOG_ERROR NANO_LOG(nanolog::LogLevel::ERR)
-#define LOG_ERROR_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::ERR, FMT __VA_OPT__(, ) __VA_ARGS__)
+#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_ERR
+#define LOG_ERR NANO_LOG(nanolog::LogLevel::ERR)
+#define LOG_ERR_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::ERR, FMT __VA_OPT__(, ) __VA_ARGS__)
 #else
-#define LOG_ERROR NANO_LOG_DISABLED
-#define LOG_ERROR_FMT(FMT, ...) ((void)0)
-#endif
-
-#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_CRIT
-#define LOG_CRIT NANO_LOG(nanolog::LogLevel::CRIT)
-#define LOG_CRIT_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::CRIT, FMT __VA_OPT__(, ) __VA_ARGS__)
-#else
-#define LOG_CRIT NANO_LOG_DISABLED
-#define LOG_CRIT_FMT(FMT, ...) ((void)0)
+#define LOG_ERR NANO_LOG_DISABLED
+#define LOG_ERR_FMT(FMT, ...) ((void)0)
 #endif
 
 #ifdef _MSC_VER

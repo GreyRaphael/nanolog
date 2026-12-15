@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -37,6 +38,31 @@ struct TempDirGuard {
         std::filesystem::remove_all(dir, ec);
     }
 };
+
+std::string format_local_date(int64_t ts_ns) {
+    nanolog::detail::TimestampCache ts;
+    return std::string(ts.date_for(ts_ns));
+}
+
+std::string today_date_str() {
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+    return format_local_date(now_ns);
+}
+
+std::filesystem::path dated_file(const std::filesystem::path& dir,
+                                 std::string_view name,
+                                 std::string_view date,
+                                 uint32_t num) {
+    return dir / (std::string(name) + "." + std::string(date) + "." + std::to_string(num) + ".txt");
+}
+
+std::filesystem::path dated_file(const std::filesystem::path& dir,
+                                 std::string_view name,
+                                 uint32_t num) {
+    return dated_file(dir, name, today_date_str(), num);
+}
 
 std::string read_all(const std::filesystem::path& p) {
     std::ifstream ifs(p, std::ios::binary);
@@ -91,7 +117,7 @@ void test_types_and_truncation() {
     emit_from_second_tu(99);
 
     nanolog::flush();
-    std::string content = read_all(guard.dir / "types.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "types", 1));
     TEST_CHECK(count_lines(content) == 8);
     TEST_CHECK(content.find("true false Z -8 250 -1600 65000 -320000 320000 123456789 987654321 -9223372036854775000 18446744073709550000") != std::string::npos);
     TEST_CHECK(content.find("3.1415926535") != std::string::npos);
@@ -108,7 +134,7 @@ void test_types_and_truncation() {
     std::cout << "test_types_and_truncation pass!\n";
 }
 
-void test_reinit_levels_and_max_files_zero() {
+void test_reinit_levels_and_max_files_per_day_zero() {
     LOG_INFO << "before_init_ignored";
 
     TempDirGuard guard1("nanolog_test_reinit1");
@@ -121,14 +147,14 @@ void test_reinit_levels_and_max_files_zero() {
     LOG_INFO << "info_line_2";
     nanolog::flush();
 
-    std::string c1 = read_all(guard1.dir / "reinit1.1.txt");
+    std::string c1 = read_all(dated_file(guard1.dir, "reinit1", 1));
     TEST_CHECK(count_lines(c1) == 2);
     TEST_CHECK(c1.find("should_be_filtered") == std::string::npos);
     TEST_CHECK(c1.find("warn_line_1") != std::string::npos);
     TEST_CHECK(c1.find("info_line_2") != std::string::npos);
 
     nanolog::shutdown();
-    LOG_CRIT << "after_shutdown_ignored";
+    LOG_ERR << "after_shutdown_ignored";
 
     TempDirGuard guard2("nanolog_test_reinit2");
     nanolog::initialize(guard2.dir.string(), "reinit2", 10, 2, 1);
@@ -137,10 +163,10 @@ void test_reinit_levels_and_max_files_zero() {
     }
     nanolog::shutdown();
 
-    std::string c2 = read_all(guard2.dir / "reinit2.1.txt");
+    std::string c2 = read_all(dated_file(guard2.dir, "reinit2", 1));
     TEST_CHECK(count_lines(c2) == 50);
     TEST_CHECK(c2.find("round2_msg 49") != std::string::npos);
-    std::cout << "test_reinit_levels_and_max_files_zero pass!\n";
+    std::cout << "test_reinit_levels_and_max_files_per_day_zero pass!\n";
 }
 
 void test_short_lived_threads_no_loss() {
@@ -164,7 +190,7 @@ void test_short_lived_threads_no_loss() {
     }
     nanolog::shutdown();
 
-    std::string content = read_all(guard.dir / "threads.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "threads", 1));
     TEST_CHECK(count_lines(content) == static_cast<size_t>(kThreads * kPerThread));
     TEST_CHECK(nanolog::dropped_count() == dropped_before);
     std::cout << "test_short_lived_threads_no_loss pass!\n";
@@ -179,14 +205,14 @@ void test_roll_real_bytes() {
     }
     nanolog::shutdown();
 
-    auto f1 = guard.dir / "roll.1.txt";
-    auto f2 = guard.dir / "roll.2.txt";
+    auto f1 = dated_file(guard.dir, "roll", 1);
+    auto f2 = dated_file(guard.dir, "roll", 2);
     TEST_CHECK(std::filesystem::exists(f1));
     TEST_CHECK(std::filesystem::exists(f2));
     auto sz1 = std::filesystem::file_size(f1);
     TEST_CHECK(sz1 >= 1024ULL * 1024ULL);
     TEST_CHECK(sz1 < 1024ULL * 1024ULL + 1024ULL);
-    std::cout << "test_roll_real_bytes pass! roll.1.txt=" << sz1 << " bytes\n";
+    std::cout << "test_roll_real_bytes pass! roll.<date>.1.txt=" << sz1 << " bytes\n";
 }
 
 void test_restart_resume_no_overwrite() {
@@ -205,7 +231,7 @@ void test_restart_resume_no_overwrite() {
         }
         nanolog::shutdown();
 
-        std::string content = read_all(guard.dir / "app.1.txt");
+        std::string content = read_all(dated_file(guard.dir, "app", 1));
         TEST_CHECK(count_lines(content) == 100);
         TEST_CHECK(content.find("session1_msg 0") != std::string::npos);
         TEST_CHECK(content.find("session1_msg 49") != std::string::npos);
@@ -222,11 +248,11 @@ void test_restart_resume_no_overwrite() {
         }
         nanolog::shutdown();
 
-        const auto f1 = guard.dir / "app.1.txt";
-        const auto f2 = guard.dir / "app.2.txt";
+        const auto f1 = dated_file(guard.dir, "app", 1);
+        const auto f2 = dated_file(guard.dir, "app", 2);
         TEST_CHECK(std::filesystem::exists(f1));
         TEST_CHECK(std::filesystem::exists(f2));
-        TEST_CHECK(!std::filesystem::exists(guard.dir / "app.3.txt"));
+        TEST_CHECK(!std::filesystem::exists(dated_file(guard.dir, "app", 3)));
         const auto f1_size_before = std::filesystem::file_size(f1);
         const auto f2_size_before = std::filesystem::file_size(f2);
         TEST_CHECK(f2_size_before < 1024ULL * 1024ULL);
@@ -248,7 +274,7 @@ void test_restart_resume_no_overwrite() {
     {
         TempDirGuard guard("nanolog_test_resume_c");
         std::filesystem::create_directories(guard.dir);
-        const auto f1 = guard.dir / "app.1.txt";
+        const auto f1 = dated_file(guard.dir, "app", 1);
         {
             std::ofstream ofs(f1, std::ios::binary);
             std::string full_block(1024ULL * 1024ULL + 128ULL, 'Z');
@@ -263,7 +289,7 @@ void test_restart_resume_no_overwrite() {
         nanolog::shutdown();
 
         TEST_CHECK(std::filesystem::file_size(f1) == f1_size_before);
-        std::string f2_content = read_all(guard.dir / "app.2.txt");
+        std::string f2_content = read_all(dated_file(guard.dir, "app", 2));
         TEST_CHECK(count_lines(f2_content) == 5);
         TEST_CHECK(f2_content.find("rolled_on_restart 4") != std::string::npos);
     }
@@ -273,46 +299,35 @@ void test_restart_resume_no_overwrite() {
 
 void test_all_log_levels() {
     TempDirGuard guard("nanolog_test_levels");
-    nanolog::set_log_level(nanolog::LogLevel::TRACE);
+    nanolog::set_log_level(nanolog::LogLevel::DEBUG);
     nanolog::initialize(guard.dir.string(), "levels", 10, 2, 1);
 
-    LOG_TRACE << "stream_trace";
     LOG_DEBUG << "stream_debug";
     LOG_INFO << "stream_info";
     LOG_WARN << "stream_warn";
-    LOG_ERROR << "stream_error";
-    LOG_CRIT << "stream_crit";
+    LOG_ERR << "stream_err";
 
-    LOG_TRACE_FMT("fmt_trace {}", 1);
-    LOG_DEBUG_FMT("fmt_debug {}", 2);
-    LOG_INFO_FMT("fmt_info {}", 3);
-    LOG_WARN_FMT("fmt_warn {}", 4);
-    LOG_ERROR_FMT("fmt_error {}", 5);
-    LOG_CRIT_FMT("fmt_crit {}", 6);
+    LOG_DEBUG_FMT("fmt_debug {}", 1);
+    LOG_INFO_FMT("fmt_info {}", 2);
+    LOG_WARN_FMT("fmt_warn {}", 3);
+    LOG_ERR_FMT("fmt_err {}", 4);
 
     nanolog::set_log_level(nanolog::LogLevel::ERR);
     LOG_WARN_FMT("filtered_warn");
-    LOG_ERROR_FMT("kept_error");
-
-    nanolog::set_log_level(nanolog::LogLevel::OFF);
-    LOG_CRIT << "filtered_crit_by_off";
-    LOG_CRIT_FMT("filtered_crit_fmt_by_off");
+    LOG_ERR_FMT("kept_error");
 
     nanolog::shutdown();
     // 恢复默认 INFO 以免影响后续测试
     nanolog::set_log_level(nanolog::LogLevel::INFO);
 
-    std::string content = read_all(guard.dir / "levels.1.txt");
-    TEST_CHECK(count_lines(content) == 13);
-    TEST_CHECK(content.find("[TRACE]") != std::string::npos && content.find("stream_trace") != std::string::npos);
+    std::string content = read_all(dated_file(guard.dir, "levels", 1));
+    TEST_CHECK(count_lines(content) == 9);
     TEST_CHECK(content.find("[DEBUG]") != std::string::npos && content.find("stream_debug") != std::string::npos);
-    TEST_CHECK(content.find("[INFO]") != std::string::npos && content.find("fmt_info 3") != std::string::npos);
-    TEST_CHECK(content.find("[WARN]") != std::string::npos && content.find("fmt_warn 4") != std::string::npos);
-    TEST_CHECK(content.find("[ERROR]") != std::string::npos && content.find("kept_error") != std::string::npos);
-    TEST_CHECK(content.find("[CRIT]") != std::string::npos && content.find("fmt_crit 6") != std::string::npos);
+    TEST_CHECK(content.find("[INFO]") != std::string::npos && content.find("fmt_info 2") != std::string::npos);
+    TEST_CHECK(content.find("[WARN]") != std::string::npos && content.find("fmt_warn 3") != std::string::npos);
+    TEST_CHECK(content.find("[ERR]") != std::string::npos && content.find("fmt_err 4") != std::string::npos);
+    TEST_CHECK(content.find("kept_error") != std::string::npos);
     TEST_CHECK(content.find("filtered_warn") == std::string::npos);
-    TEST_CHECK(content.find("filtered_crit_by_off") == std::string::npos);
-    TEST_CHECK(content.find("filtered_crit_fmt_by_off") == std::string::npos);
     std::cout << "test_all_log_levels pass!\n";
 }
 
@@ -325,7 +340,7 @@ void test_timestamp_and_float_format() {
     LOG_WARN << "next_sec";
     nanolog::shutdown();
 
-    std::string content = read_all(guard.dir / "fmt.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "fmt", 1));
     TEST_CHECK(count_lines(content) == 2);
     auto pos1 = content.find(']');
     TEST_CHECK(pos1 == 30);
@@ -363,8 +378,8 @@ void test_fmt_macro() {
     LOG_INFO_FMT("mix i={} f={:.2f} b={} s={} mut={} sv={} null={} ptr={}",
                  42, 3.14159, true, dyn, mut_str, sv, null_p, &x);
     LOG_WARN_FMT("ptr_null={}", nullptr);
-    LOG_CRIT_FMT("long4k={}", long_4k);
-    LOG_CRIT_FMT("huge70k={}", huge_70k);
+    LOG_ERR_FMT("long4k={}", long_4k);
+    LOG_ERR_FMT("huge70k={}", huge_70k);
 
     const bool branch_cond = true;
     if (branch_cond)
@@ -373,7 +388,7 @@ void test_fmt_macro() {
         LOG_WARN_FMT("branch_bad {}", 8);
 
     nanolog::shutdown();
-    std::string content = read_all(guard.dir / "fmt_macro.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "fmt_macro", 1));
     TEST_CHECK(count_lines(content) == 6);
     TEST_CHECK(content.find("plain {}") != std::string::npos);
     TEST_CHECK(content.find("mix i=42 f=3.14 b=true s=dyn_fmt mut=mut_fmt sv=sv_fmt null=(null) ptr=0x") != std::string::npos);
@@ -414,7 +429,7 @@ void test_reentrant_and_exception_recovery() {
     LOG_INFO_FMT("after_exception_fmt {}", 1000);
     nanolog::shutdown();
 
-    std::string content = read_all(guard.dir / "reentrant.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "reentrant", 1));
     TEST_CHECK(count_lines(content) == 6);
     TEST_CHECK(content.find("outer_before 3 outer_after") != std::string::npos);
     TEST_CHECK(content.find("inner_stream 1") != std::string::npos);
@@ -438,7 +453,7 @@ void test_dropped_count_on_full_queue() {
     nanolog::shutdown();
     const uint64_t dropped = nanolog::dropped_count();
     TEST_CHECK(dropped == 20);
-    std::string content = read_all(guard.dir / "drop.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "drop", 1));
     TEST_CHECK(content.find("[WARN][nanolog] dropped 20 log messages (total: 20)") != std::string::npos);
     std::cout << "test_dropped_count_on_full_queue pass! dropped=" << dropped << "\n";
 }
@@ -466,7 +481,7 @@ void test_overflow_block_policy() {
     nanolog::shutdown();
 
     TEST_CHECK(nanolog::dropped_count() == 0);
-    std::string content = read_all(guard.dir / "block.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "block", 1));
     TEST_CHECK(count_lines(content) == static_cast<size_t>(kThreads * kPerThread));
 
     // 同时验证 queue_mb = 0 在 BLOCK 模式下因 max_payload_size() == 0 不会死锁
@@ -490,7 +505,7 @@ void test_roll_zero_and_unwritable_dir() {
             LOG_INFO_FMT("roll_zero_line {}", i);
         }
         nanolog::shutdown();
-        std::string content = read_all(guard.dir / "roll0.1.txt");
+        std::string content = read_all(dated_file(guard.dir, "roll0", 1));
         TEST_CHECK(count_lines(content) == 100);
     }
 
@@ -535,7 +550,7 @@ void test_multi_queue_timestamp_merge() {
     nanolog::shutdown();
 
     TEST_CHECK(nanolog::dropped_count() == dropped_before);
-    std::string content = read_all(guard.dir / "merge.1.txt");
+    std::string content = read_all(dated_file(guard.dir, "merge", 1));
     TEST_CHECK(count_lines(content) == static_cast<size_t>(kThreads * kPerThread));
 
     std::array<int, kThreads> expected{};
@@ -591,7 +606,7 @@ void test_thread_name_and_os_tid() {
         LOG_INFO << "line3_restored";
         nanolog::shutdown();
 
-        std::string content = read_all(guard.dir / "tname1.1.txt");
+        std::string content = read_all(dated_file(guard.dir, "tname1", 1));
         TEST_CHECK(count_lines(content) == 3);
         const size_t eol1 = content.find('\n');
         const size_t eol2 = content.find('\n', eol1 + 1);
@@ -624,7 +639,7 @@ void test_thread_name_and_os_tid() {
         t1.join();
         nanolog::shutdown();
 
-        std::string c1 = read_all(guard.dir / "tname2.1.txt");
+        std::string c1 = read_all(dated_file(guard.dir, "tname2", 1));
         TEST_CHECK(c1.find("[INFO][pre-init-main][") != std::string::npos);
         TEST_CHECK(c1.find("[INFO][worker-0][") != std::string::npos);
         TEST_CHECK(c1.find("[INFO][worker-1][") != std::string::npos);
@@ -634,12 +649,106 @@ void test_thread_name_and_os_tid() {
         LOG_INFO << "main_after_reinit";
         nanolog::shutdown();
 
-        std::string c2 = read_all(guard_reinit.dir / "tname3.1.txt");
+        std::string c2 = read_all(dated_file(guard_reinit.dir, "tname3", 1));
         TEST_CHECK(c2.find("[INFO][pre-init-main][") != std::string::npos);
         nanolog::set_thread_name("");
     }
 
     std::cout << "test_thread_name_and_os_tid pass!\n";
+}
+
+void test_daily_rollover() {
+    TempDirGuard guard("nanolog_test_daily");
+    const int64_t day1_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+    const int64_t day2_ns = day1_ns + 36LL * 3600LL * 1'000'000'000LL;
+    const std::string day1 = format_local_date(day1_ns);
+    const std::string day2 = format_local_date(day2_ns);
+    TEST_CHECK(day2 > day1);
+
+    {
+        static const std::string kDay1Payload = "day1_payload_" + std::string(180, 'D');
+        static const std::string kDay2Payload = "day2_payload_" + std::string(180, 'E');
+        static const std::string kStragglerPayload = "day1_straggler_" + std::string(180, 'S');
+        static const nanolog::detail::LogSite site_d1{
+            "daily.cpp", "test_daily_rollover", 1, nanolog::LogLevel::INFO, kDay1Payload.c_str(),
+            &nanolog::detail::decode_fmt_args<>};
+        static const nanolog::detail::LogSite site_d2{
+            "daily.cpp", "test_daily_rollover", 2, nanolog::LogLevel::INFO, kDay2Payload.c_str(),
+            &nanolog::detail::decode_fmt_args<>};
+        static const nanolog::detail::LogSite site_straggler{
+            "daily.cpp", "test_daily_rollover", 3, nanolog::LogLevel::INFO, kStragglerPayload.c_str(),
+            &nanolog::detail::decode_fmt_args<>};
+
+        auto make_pkt = [](int64_t ts_ns, const nanolog::detail::LogSite* site) {
+            std::array<char, sizeof(nanolog::detail::LogHeader)> buf{};
+            const nanolog::detail::LogHeader hdr{ts_ns, site};
+            std::memcpy(buf.data(), &hdr, sizeof(hdr));
+            return buf;
+        };
+
+        nanolog::detail::FileWriter writer(guard.dir.string(), "daily", 1, 2);
+
+        // 1. day1 写入约 1.35MB，从 daily.<day1>.1.txt 滚入 daily.<day1>.2.txt
+        const auto pkt_d1 = make_pkt(day1_ns, &site_d1);
+        for (int i = 0; i < 5000; ++i) {
+            writer.write("w0", pkt_d1.data(), pkt_d1.size());
+        }
+        writer.flush();
+
+        const auto d1_f1 = dated_file(guard.dir, "daily", day1, 1);
+        const auto d1_f2 = dated_file(guard.dir, "daily", day1, 2);
+        TEST_CHECK(std::filesystem::exists(d1_f1));
+        TEST_CHECK(std::filesystem::exists(d1_f2));
+        TEST_CHECK(!std::filesystem::exists(dated_file(guard.dir, "daily", day1, 3)));
+        const auto d1_f1_size = std::filesystem::file_size(d1_f1);
+        const auto d1_f2_size = std::filesystem::file_size(d1_f2);
+        TEST_CHECK(d1_f1_size >= 1024ULL * 1024ULL);
+        TEST_CHECK(d1_f2_size > 0 && d1_f2_size < 1024ULL * 1024ULL);
+
+        // 2. 跨日切到 day2，必须从 daily.<day2>.1.txt 重新编号，且不修改 day1 文件
+        const auto pkt_d2 = make_pkt(day2_ns, &site_d2);
+        for (int i = 0; i < 3; ++i) {
+            writer.write("w0", pkt_d2.data(), pkt_d2.size());
+        }
+        writer.flush();
+
+        const auto d2_f1 = dated_file(guard.dir, "daily", day2, 1);
+        const auto d2_f2 = dated_file(guard.dir, "daily", day2, 2);
+        TEST_CHECK(std::filesystem::exists(d2_f1));
+        TEST_CHECK(!std::filesystem::exists(d2_f2));
+        TEST_CHECK(!std::filesystem::exists(dated_file(guard.dir, "daily", day1, 3)));
+        TEST_CHECK(std::filesystem::file_size(d1_f1) == d1_f1_size);
+        TEST_CHECK(std::filesystem::file_size(d1_f2) == d1_f2_size);
+        TEST_CHECK(read_all(d1_f2).find("day2_payload_") == std::string::npos);
+        TEST_CHECK(count_lines(read_all(d2_f1)) == 3);
+
+        // 3. 乱序旧日期消息落入当前 day2 文件，不切回也不破坏 day1
+        const auto pkt_straggler = make_pkt(day1_ns, &site_straggler);
+        writer.write("w0", pkt_straggler.data(), pkt_straggler.size());
+        writer.flush();
+
+        TEST_CHECK(std::filesystem::file_size(d1_f1) == d1_f1_size);
+        TEST_CHECK(std::filesystem::file_size(d1_f2) == d1_f2_size);
+        const std::string d2_f1_after_straggler = read_all(d2_f1);
+        TEST_CHECK(count_lines(d2_f1_after_straggler) == 4);
+        TEST_CHECK(d2_f1_after_straggler.find("day1_straggler_") != std::string::npos);
+
+        // 4. 在 day2 继续写超过 2.2MB，验证当天的 max_files_per_day = 2 循环复用且 day1 文件完好
+        for (int i = 0; i < 10000; ++i) {
+            writer.write("w0", pkt_d2.data(), pkt_d2.size());
+        }
+        writer.flush();
+
+        TEST_CHECK(std::filesystem::exists(d2_f1));
+        TEST_CHECK(std::filesystem::exists(d2_f2));
+        TEST_CHECK(!std::filesystem::exists(dated_file(guard.dir, "daily", day2, 3)));
+        TEST_CHECK(std::filesystem::file_size(d1_f1) == d1_f1_size);
+        TEST_CHECK(std::filesystem::file_size(d1_f2) == d1_f2_size);
+    }
+
+    std::cout << "test_daily_rollover pass! day1=" << day1 << " day2=" << day2 << "\n";
 }
 
 void bench_throughput_and_latency() {
@@ -711,7 +820,7 @@ void bench_throughput_and_latency() {
 
 int main() {
     test_types_and_truncation();
-    test_reinit_levels_and_max_files_zero();
+    test_reinit_levels_and_max_files_per_day_zero();
     test_short_lived_threads_no_loss();
     test_roll_real_bytes();
     test_restart_resume_no_overwrite();
@@ -724,6 +833,7 @@ int main() {
     test_roll_zero_and_unwritable_dir();
     test_multi_queue_timestamp_merge();
     test_thread_name_and_os_tid();
+    test_daily_rollover();
     bench_throughput_and_latency();
     std::cout << "all P2 nanolog tests pass!\n";
 }

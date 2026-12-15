@@ -10,10 +10,10 @@ void test_console() {
 void test_file() {
     nanolog::initialize(
         "log",   // log_directory
-        "main",  // log _file_name
-        1,       // log_file_roll_size_mb
-        3,       // max_files
-        10);     // queue sie in mb
+        "main",  // log_file_name
+        1,       // roll_size_mb
+        3,       // max_files_per_day
+        10);     // queue_mb
     for (auto i = 0; i < 4e4; ++i) {
         LOG_INFO << "hello" << i << "world" << 10.1 * i << 'x';
     }
