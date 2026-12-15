@@ -1,9 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>  // std::aligned_alloc (optional dependent on implementation)
-#include <cstring>  // std::memset
-#include <new>      // hardware_destructive_interference_size, std::align_val_t
+#include <new>  // std::align_val_t
 
 // 使用 C++20 Concepts 约束回调函数
 template <typename T, typename Header>
@@ -169,6 +167,7 @@ class SPSCVarQueueStack {
         uint32_t read_idx_cache = 0;
     } c;
 };
+
 
 class SPSCVarQueueHeap {
    public:
@@ -350,7 +349,6 @@ class SPSCVarQueueHeap {
 
    private:
     // 1. 缓冲区指针与容量 (Read Only after init)
-    // 放在这里，与 p_shared 隔开一定距离，或者依靠 CacheLine 对齐保护
     MsgHeader* blk = nullptr;
     uint32_t blk_cnt = 0;
 

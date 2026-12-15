@@ -292,17 +292,51 @@ void test_reentrant_and_exception_recovery() {
 
 void test_dropped_count_on_full_queue() {
     TempDirGuard guard("nanolog_test_drop");
-    const uint64_t before = nanolog::dropped_count();
-    // queue_mb = 0 -> blk_cnt 钳位到 2 (8 bytes)，必然容纳不下任何日志，触发 dropped_count 计数
+    // queue_mb = 0 -> blk_cnt 钳位到 2 (8 bytes)，必然容纳不下任何日志，且 initialize 会重置 dropped_count
     nanolog::initialize(guard.dir.string(), "drop", 10, 2, 0);
+    TEST_CHECK(nanolog::dropped_count() == 0);
     for (int i = 0; i < 10; ++i) {
         LOG_INFO << "drop_stream" << i;
         LOG_INFO_FMT("drop_fmt {}", i);
     }
     nanolog::shutdown();
-    const uint64_t after = nanolog::dropped_count();
-    TEST_CHECK(after == before + 20);
-    std::cout << "test_dropped_count_on_full_queue pass! dropped=" << (after - before) << "\n";
+    const uint64_t dropped = nanolog::dropped_count();
+    TEST_CHECK(dropped == 20);
+    std::cout << "test_dropped_count_on_full_queue pass! dropped=" << dropped << "\n";
+}
+
+void test_roll_zero_and_unwritable_dir() {
+    // 1. roll_mb = 0 应钳位为 1MB，而不是逐行截断
+    {
+        TempDirGuard guard("nanolog_test_roll0");
+        nanolog::initialize(guard.dir.string(), "roll0", 0, 2, 1);
+        for (int i = 0; i < 100; ++i) {
+            LOG_INFO_FMT("roll_zero_line {}", i);
+        }
+        nanolog::shutdown();
+        std::string content = read_all(guard.dir / "roll0.1.txt");
+        TEST_CHECK(count_lines(content) == 100);
+    }
+
+    // 2. 文件打开失败（父路径指向普通文件）不应抛异常、不崩溃、不无限积压缓冲区
+    {
+        TempDirGuard guard("nanolog_test_unwritable");
+        std::filesystem::create_directories(guard.dir);
+        auto blocker = guard.dir / "blocker_file";
+        {
+            std::ofstream ofs(blocker);
+            ofs << "block";
+        }
+        auto bad_dir = blocker / "sub";
+        nanolog::initialize(bad_dir.string(), "bad", 1, 2, 2);
+        std::string pad(200, 'X');
+        for (int i = 0; i < 5000; ++i) {
+            LOG_INFO_FMT("unwritable {} {}", i, pad);
+        }
+        nanolog::flush();
+        nanolog::shutdown();
+    }
+    std::cout << "test_roll_zero_and_unwritable_dir pass!\n";
 }
 
 void test_multi_queue_timestamp_merge() {
@@ -431,6 +465,7 @@ int main() {
     test_fmt_macro();
     test_reentrant_and_exception_recovery();
     test_dropped_count_on_full_queue();
+    test_roll_zero_and_unwritable_dir();
     test_multi_queue_timestamp_merge();
     bench_throughput_and_latency();
     std::cout << "all P2 nanolog tests pass!\n";
