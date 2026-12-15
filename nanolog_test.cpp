@@ -185,6 +185,88 @@ void test_roll_real_bytes() {
     std::cout << "test_roll_real_bytes pass! roll.1.txt=" << sz1 << " bytes\n";
 }
 
+void test_restart_resume_no_overwrite() {
+    // 场景 A: 未满文件重启续写，历史日志不丢失
+    {
+        TempDirGuard guard("nanolog_test_resume_a");
+        nanolog::initialize(guard.dir.string(), "app", 10, 3, 1);
+        for (int i = 0; i < 50; ++i) {
+            LOG_INFO_FMT("session1_msg {}", i);
+        }
+        nanolog::shutdown();
+
+        nanolog::initialize(guard.dir.string(), "app", 10, 3, 1);
+        for (int i = 0; i < 50; ++i) {
+            LOG_INFO_FMT("session2_msg {}", i);
+        }
+        nanolog::shutdown();
+
+        std::string content = read_all(guard.dir / "app.1.txt");
+        TEST_CHECK(count_lines(content) == 100);
+        TEST_CHECK(content.find("session1_msg 0") != std::string::npos);
+        TEST_CHECK(content.find("session1_msg 49") != std::string::npos);
+        TEST_CHECK(content.find("session2_msg 0") != std::string::npos);
+        TEST_CHECK(content.find("session2_msg 49") != std::string::npos);
+    }
+
+    // 场景 B: 跨文件滚动后重启，保留 .1.txt 并续写 .2.txt
+    {
+        TempDirGuard guard("nanolog_test_resume_b");
+        nanolog::initialize(guard.dir.string(), "app", 1, 3, 4);
+        for (int i = 0; i < 10000; ++i) {
+            LOG_INFO << "resume_roll_payload" << i << "extra_padding_0123456789";
+        }
+        nanolog::shutdown();
+
+        const auto f1 = guard.dir / "app.1.txt";
+        const auto f2 = guard.dir / "app.2.txt";
+        TEST_CHECK(std::filesystem::exists(f1));
+        TEST_CHECK(std::filesystem::exists(f2));
+        TEST_CHECK(!std::filesystem::exists(guard.dir / "app.3.txt"));
+        const auto f1_size_before = std::filesystem::file_size(f1);
+        const auto f2_size_before = std::filesystem::file_size(f2);
+        TEST_CHECK(f2_size_before < 1024ULL * 1024ULL);
+        const size_t f2_lines_before = count_lines(read_all(f2));
+
+        nanolog::initialize(guard.dir.string(), "app", 1, 3, 4);
+        for (int i = 0; i < 20; ++i) {
+            LOG_INFO_FMT("after_restart {}", i);
+        }
+        nanolog::shutdown();
+
+        TEST_CHECK(std::filesystem::file_size(f1) == f1_size_before);
+        std::string f2_content = read_all(f2);
+        TEST_CHECK(count_lines(f2_content) == f2_lines_before + 20);
+        TEST_CHECK(f2_content.find("after_restart 19") != std::string::npos);
+    }
+
+    // 场景 C: 最新文件已达滚动上限时重启，直接滚入下一编号
+    {
+        TempDirGuard guard("nanolog_test_resume_c");
+        std::filesystem::create_directories(guard.dir);
+        const auto f1 = guard.dir / "app.1.txt";
+        {
+            std::ofstream ofs(f1, std::ios::binary);
+            std::string full_block(1024ULL * 1024ULL + 128ULL, 'Z');
+            ofs.write(full_block.data(), static_cast<std::streamsize>(full_block.size()));
+        }
+        const auto f1_size_before = std::filesystem::file_size(f1);
+
+        nanolog::initialize(guard.dir.string(), "app", 1, 3, 1);
+        for (int i = 0; i < 5; ++i) {
+            LOG_INFO_FMT("rolled_on_restart {}", i);
+        }
+        nanolog::shutdown();
+
+        TEST_CHECK(std::filesystem::file_size(f1) == f1_size_before);
+        std::string f2_content = read_all(guard.dir / "app.2.txt");
+        TEST_CHECK(count_lines(f2_content) == 5);
+        TEST_CHECK(f2_content.find("rolled_on_restart 4") != std::string::npos);
+    }
+
+    std::cout << "test_restart_resume_no_overwrite pass!\n";
+}
+
 void test_timestamp_and_float_format() {
     TempDirGuard guard("nanolog_test_fmt");
     nanolog::initialize(guard.dir.string(), "fmt", 10, 3, 1);
@@ -463,6 +545,7 @@ int main() {
     test_reinit_levels_and_max_files_zero();
     test_short_lived_threads_no_loss();
     test_roll_real_bytes();
+    test_restart_resume_no_overwrite();
     test_timestamp_and_float_format();
     test_fmt_macro();
     test_reentrant_and_exception_recovery();

@@ -591,7 +591,7 @@ class FileWriter {
             std::filesystem::create_directories(m_base_path.parent_path(), ec);
         }
         m_buf.reserve(kBatchBufSize + 1024);
-        roll_file();
+        open_or_resume_file();
     }
 
     FileWriter() : m_is_console(true), m_fp(stdout) {
@@ -629,13 +629,19 @@ class FileWriter {
     }
 
    private:
-    static std::FILE *open_file(const std::filesystem::path &p) {
+    std::filesystem::path file_path_for(uint32_t num) const {
+        std::filesystem::path path = m_base_path;
+        path += "." + std::to_string(num) + ".txt";
+        return path;
+    }
+
+    static std::FILE *open_file(const std::filesystem::path &p, bool append) {
 #ifdef _MSC_VER
-        return _wfsopen(p.c_str(), L"wb", _SH_DENYNO);
+        return _wfsopen(p.c_str(), append ? L"ab" : L"wb", _SH_DENYNO);
 #elif defined(_WIN32)
-        return _wfopen(p.c_str(), L"wb");
+        return _wfopen(p.c_str(), append ? L"ab" : L"wb");
 #else
-        return std::fopen(p.c_str(), "wb");
+        return std::fopen(p.c_str(), append ? "ab" : "wb");
 #endif
     }
 
@@ -659,10 +665,51 @@ class FileWriter {
         drain_buf();
         close_file();
         m_file_num = (m_file_num % m_max_files) + 1;
-        std::filesystem::path path = m_base_path;
-        path += "." + std::to_string(m_file_num) + ".txt";
-        m_fp = open_file(path);
+        m_fp = open_file(file_path_for(m_file_num), false);
         m_written = 0;
+    }
+
+    void open_or_resume_file() {
+        bool found = false;
+        uint32_t best_num = 0;
+        size_t best_size = 0;
+        std::filesystem::file_time_type best_mtime{};
+
+        for (uint32_t i = 1; i <= m_max_files; ++i) {
+            const auto p = file_path_for(i);
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(p, ec)) continue;
+            const auto fsz = std::filesystem::file_size(p, ec);
+            if (ec) continue;
+            const auto mtime = std::filesystem::last_write_time(p, ec);
+            if (ec) continue;
+
+            const size_t sz = static_cast<size_t>(fsz);
+            const bool cur_unfull = sz < m_roll_size;
+            const bool best_unfull = best_size < m_roll_size;
+            const bool better = !found ||
+                                (mtime > best_mtime) ||
+                                (mtime == best_mtime && cur_unfull != best_unfull && cur_unfull) ||
+                                (mtime == best_mtime && cur_unfull == best_unfull && i > best_num);
+            if (better) {
+                found = true;
+                best_num = i;
+                best_size = sz;
+                best_mtime = mtime;
+            }
+        }
+
+        if (!found) {
+            roll_file();
+            return;
+        }
+        m_file_num = best_num;
+        if (best_size < m_roll_size) {
+            m_fp = open_file(file_path_for(best_num), true);
+            m_written = best_size;
+        } else {
+            roll_file();
+        }
     }
 
     size_t m_roll_size = 0;
