@@ -42,7 +42,7 @@ jobs:
         if: ${{ !matrix.is_windows }}
         run: |
           mkdir -p /tmp/standalone_header_check
-          cp nanolog.hpp /tmp/standalone_header_check/
+          cp include/nanolog.hpp /tmp/standalone_header_check/
           cat << 'EOF' > /tmp/standalone_header_check/smoke.cpp
           #include "nanolog.hpp"
           int main() {
@@ -57,7 +57,7 @@ jobs:
           EOF
           g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread /tmp/standalone_header_check/smoke.cpp -o /tmp/standalone_header_check/smoke
           /tmp/standalone_header_check/smoke
-          test -f /tmp/standalone_header_check/logs/smoke.1.txt
+          ls /tmp/standalone_header_check/logs/smoke.*.1.txt
           rm -rf /tmp/standalone_header_check
 
       - name: Verify Standalone Header (Windows)
@@ -66,7 +66,7 @@ jobs:
         run: |
           $dir = Join-Path $env:RUNNER_TEMP "standalone_header_check"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item nanolog.hpp -Destination $dir
+          Copy-Item include\nanolog.hpp -Destination $dir
           $smokeLines = @(
             '#include "nanolog.hpp"',
             'int main() {',
@@ -96,7 +96,7 @@ jobs:
           Push-Location $dir
           & (Join-Path $dir "b\Release\smoke.exe")
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path "logs\smoke.1.txt")) { exit 1 }
+          if (-not (Get-ChildItem -Path "logs\smoke.*.1.txt")) { exit 1 }
           Pop-Location
           Remove-Item -Recurse -Force $dir
 
@@ -149,4 +149,4 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: ${{ inputs.tag || github.ref_name }}
           body_path: release_notes.md
-          files: nanolog.hpp
+          files: include/nanolog.hpp

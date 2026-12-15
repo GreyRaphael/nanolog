@@ -892,5 +892,5 @@ int main() {
     test_thread_name_and_os_tid();
     test_daily_rollover();
     bench_throughput_and_latency();
-    std::cout << "all P2 nanolog tests pass!\n";
+    std::cout << "all nanolog tests pass!\n";
 }

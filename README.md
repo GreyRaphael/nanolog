@@ -287,3 +287,29 @@ int main() {
   - 前几天的历史文件不会被覆盖或自动删除，方便按日期归档、检索与 `cron`/脚本清理过期天数日志。
 - **重启续写**：
   - 进程在同一天内重启时，会自动扫描当天已有的 `.<YYYY-MM-DD>.1.txt` ~ `.<max_files_per_day>.txt`，选择最新写入的文件：未满则追加续写，已满则顺延到下一编号（不丢失重启前已落盘日志）。
+
+---
+
+## 项目结构与本地测试
+
+```text
+nanolog/
+├── include/nanolog.hpp      # 唯一的库文件（single header-only）
+├── examples/main.cpp        # 最小使用示例
+├── tests/                   # 单元/并发/基准测试
+│   ├── nanolog_test.cpp
+│   └── nanolog_odr_tu.cpp   # 多翻译单元 ODR 校验
+├── CMakeLists.txt           # 提供 nanolog::nanolog INTERFACE target
+├── CHANGELOG.md
+└── README.md
+```
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build -C Release --output-on-failure
+
+# 可选 CMake 开关（作为子项目引入时默认均为 OFF）
+#   -DNANOLOG_BUILD_TESTS=ON      构建 tests/
+#   -DNANOLOG_BUILD_EXAMPLES=ON   构建 examples/
+```

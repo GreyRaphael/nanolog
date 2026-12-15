@@ -17,13 +17,18 @@ jobs:
         include:
           - name: Linux GCC (Release)
             os: ubuntu-latest
-            cc: gcc
             cxx: g++
+            cxx_flags: ""
+            is_windows: false
+          - name: Linux GCC (Release, no std::format)
+            os: ubuntu-latest
+            cxx: g++
+            cxx_flags: "-DNANOLOG_HAS_STD_FORMAT=0"
             is_windows: false
           - name: Linux Clang (Release)
             os: ubuntu-latest
-            cc: clang
             cxx: clang++
+            cxx_flags: ""
             is_windows: false
           - name: Windows MSVC (Release)
             os: windows-latest
@@ -34,7 +39,11 @@ jobs:
 
       - name: Configure (Linux)
         if: ${{ !matrix.is_windows }}
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}"
 
       - name: Configure (Windows)
         if: ${{ matrix.is_windows }}
@@ -49,23 +58,25 @@ jobs:
       - name: Smoke Test (Linux)
         if: ${{ !matrix.is_windows }}
         run: |
-          BIN="$PWD/build/main"
+          BIN="$PWD/build/nanolog_example"
           mkdir -p /tmp/nanolog_smoke
           (cd /tmp/nanolog_smoke && "$BIN")
           ls -lh /tmp/nanolog_smoke/log
+          ls /tmp/nanolog_smoke/log/main.*.1.txt
           rm -rf /tmp/nanolog_smoke
 
       - name: Smoke Test (Windows)
         if: ${{ matrix.is_windows }}
         shell: pwsh
         run: |
-          $bin = Join-Path $PWD "build\Release\main.exe"
+          $bin = Join-Path $PWD "build\Release\nanolog_example.exe"
           $tmp = Join-Path $env:RUNNER_TEMP "nanolog_smoke"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           Push-Location $tmp
           & $bin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem -Path "log"
+          if (-not (Get-ChildItem -Path "log\main.*.1.txt")) { exit 1 }
           Pop-Location
           Remove-Item -Recurse -Force $tmp
 
@@ -77,12 +88,10 @@ jobs:
       matrix:
         include:
           - name: Linux GCC ASan+UBSan
-            cc: gcc
             cxx: g++
             flags: "-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g"
             disable_aslr: false
           - name: Linux Clang TSan
-            cc: clang
             cxx: clang++
             flags: "-fsanitize=thread -fno-omit-frame-pointer -O1 -g"
             disable_aslr: true
@@ -94,7 +103,6 @@ jobs:
         run: >
           cmake -B build
           -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DCMAKE_C_COMPILER=${{ matrix.cc }}
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
 
