@@ -565,6 +565,83 @@ void test_multi_queue_timestamp_merge() {
     std::cout << "test_multi_queue_timestamp_merge pass! interleaves=" << switches << "\n";
 }
 
+void test_thread_name_and_os_tid() {
+    auto extract_tid = [](std::string_view line) -> std::string_view {
+        const size_t p1 = line.find("[INFO][");
+        TEST_CHECK(p1 != std::string_view::npos);
+        const size_t start = p1 + 7;
+        const size_t end = line.find(']', start);
+        TEST_CHECK(end != std::string_view::npos);
+        return line.substr(start, end - start);
+    };
+
+    // 1. 默认输出应为十进制数字 OS TID，支持运行中动态改名及空串还原
+    {
+        TempDirGuard guard("nanolog_test_tname1");
+        nanolog::initialize(guard.dir.string(), "tname1", 10, 2, 1);
+
+        LOG_INFO << "line1_os_tid";
+        nanolog::flush();
+
+        nanolog::set_thread_name("io-main");
+        LOG_INFO << "line2_named";
+        nanolog::flush();
+
+        nanolog::set_thread_name("");
+        LOG_INFO << "line3_restored";
+        nanolog::shutdown();
+
+        std::string content = read_all(guard.dir / "tname1.1.txt");
+        TEST_CHECK(count_lines(content) == 3);
+        const size_t eol1 = content.find('\n');
+        const size_t eol2 = content.find('\n', eol1 + 1);
+        const std::string_view tid1 = extract_tid(std::string_view(content).substr(0, eol1));
+        const std::string_view tid2 = extract_tid(std::string_view(content).substr(eol1 + 1, eol2 - eol1 - 1));
+        const std::string_view tid3 = extract_tid(std::string_view(content).substr(eol2 + 1));
+
+        TEST_CHECK(!tid1.empty());
+        for (char c : tid1) TEST_CHECK(c >= '0' && c <= '9');
+        TEST_CHECK(tid2 == "io-main");
+        TEST_CHECK(tid3 == tid1);
+    }
+
+    // 2. initialize 前设名、多线程各自独立线程名，以及二次 initialize 后继承自定义线程名
+    {
+        TempDirGuard guard("nanolog_test_tname2");
+        nanolog::set_thread_name("pre-init-main");
+        nanolog::initialize(guard.dir.string(), "tname2", 10, 2, 1);
+        LOG_INFO << "main_before_reinit";
+
+        std::thread t0([] {
+            nanolog::set_thread_name("worker-0");
+            LOG_INFO << "from_w0";
+        });
+        std::thread t1([] {
+            nanolog::set_thread_name("worker-1");
+            LOG_INFO << "from_w1";
+        });
+        t0.join();
+        t1.join();
+        nanolog::shutdown();
+
+        std::string c1 = read_all(guard.dir / "tname2.1.txt");
+        TEST_CHECK(c1.find("[INFO][pre-init-main][") != std::string::npos);
+        TEST_CHECK(c1.find("[INFO][worker-0][") != std::string::npos);
+        TEST_CHECK(c1.find("[INFO][worker-1][") != std::string::npos);
+
+        TempDirGuard guard_reinit("nanolog_test_tname3");
+        nanolog::initialize(guard_reinit.dir.string(), "tname3", 10, 2, 1);
+        LOG_INFO << "main_after_reinit";
+        nanolog::shutdown();
+
+        std::string c2 = read_all(guard_reinit.dir / "tname3.1.txt");
+        TEST_CHECK(c2.find("[INFO][pre-init-main][") != std::string::npos);
+        nanolog::set_thread_name("");
+    }
+
+    std::cout << "test_thread_name_and_os_tid pass!\n";
+}
+
 void bench_throughput_and_latency() {
     TempDirGuard guard("nanolog_test_bench");
     nanolog::initialize(guard.dir.string(), "bench", 64, 4, 16);
@@ -646,6 +723,7 @@ int main() {
     test_overflow_block_policy();
     test_roll_zero_and_unwritable_dir();
     test_multi_queue_timestamp_merge();
+    test_thread_name_and_os_tid();
     bench_throughput_and_latency();
     std::cout << "all P2 nanolog tests pass!\n";
 }

@@ -30,6 +30,14 @@
 #include <share.h>
 #include <wchar.h>
 #endif
+#ifdef __linux__
+#include <sys/syscall.h>
+#ifdef __GLIBC__
+extern "C" long syscall(long, ...) noexcept;
+#else
+extern "C" long syscall(long, ...);
+#endif
+#endif
 #include <string>
 #include <string_view>
 #include <thread>
@@ -415,18 +423,55 @@ class SPSCVarQueueHeap {
     } c;
 };
 
+inline std::string format_os_tid() {
+    char buf[32];
+    auto to_dec = [&buf](auto val) -> std::string {
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+        return (ec == std::errc{}) ? std::string(buf, static_cast<size_t>(ptr - buf)) : std::string{};
+    };
+#if defined(__linux__) && defined(SYS_gettid)
+    if (const long tid = ::syscall(SYS_gettid); tid > 0) {
+        if (auto s = to_dec(tid); !s.empty()) return s;
+    }
+#endif
+    const auto id = std::this_thread::get_id();
+    if constexpr (std::is_trivially_copyable_v<std::thread::id> && sizeof(id) == sizeof(uint64_t)) {
+        uint64_t raw = 0;
+        std::memcpy(&raw, &id, sizeof(raw));
+        if (auto s = to_dec(raw); !s.empty()) return s;
+    } else if constexpr (std::is_trivially_copyable_v<std::thread::id> && sizeof(id) == sizeof(uint32_t)) {
+        uint32_t raw = 0;
+        std::memcpy(&raw, &id, sizeof(raw));
+        if (auto s = to_dec(raw); !s.empty()) return s;
+    }
+    auto s = to_dec(std::hash<std::thread::id>{}(id));
+    return s.empty() ? std::string("0") : s;
+}
+
 struct ThreadQueue {
-    explicit ThreadQueue(uint32_t bytes) : ring(bytes) {
-        char buf[32];
-        const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
-        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), tid_hash, 16);
-        if (ec == std::errc{}) {
-            tid_str.assign(buf, static_cast<size_t>(ptr - buf));
+    ThreadQueue(uint32_t bytes, std::string initial_name)
+        : ring(bytes), tid_str(initial_name.empty() ? format_os_tid() : std::move(initial_name)) {}
+
+    void set_name(std::string_view name) {
+        std::lock_guard<std::mutex> lock(name_mutex);
+        pending_name = name.empty() ? format_os_tid() : std::string(name);
+        name_dirty.store(true, std::memory_order_release);
+    }
+
+    void sync_name() {
+        if (!name_dirty.load(std::memory_order_acquire)) [[likely]] return;
+        std::lock_guard<std::mutex> lock(name_mutex);
+        if (name_dirty.load(std::memory_order_relaxed)) {
+            tid_str = std::move(pending_name);
+            name_dirty.store(false, std::memory_order_release);
         }
     }
 
     SPSCVarQueueHeap ring;
     std::string tid_str;
+    std::mutex name_mutex;
+    std::string pending_name;
+    alignas(kCacheLineSize) std::atomic<bool> name_dirty{false};
     alignas(kCacheLineSize) std::atomic<bool> detached{false};
 };
 
@@ -916,6 +961,9 @@ class NanoLogger {
         bool more = false;
         do {
             sync_pending_queues();
+            for (auto &tq : m_local_queues) {
+                tq->sync_name();
+            }
             did_work = false;
             more = false;
 
@@ -1074,6 +1122,14 @@ class ThreadBuffer {
         }
     }
 
+    void set_name(std::string_view name) {
+        m_custom_name.assign(name);
+        if (m_tq && m_gen == g_state.generation.load(std::memory_order_acquire)) {
+            m_tq->set_name(name);
+            if (m_logger) m_logger->notify_work();
+        }
+    }
+
    private:
     void sync_logger() {
         std::lock_guard<std::mutex> lock(g_state.init_mutex);
@@ -1085,7 +1141,7 @@ class ThreadBuffer {
             m_logger = std::move(active);
             if (m_logger) {
                 const uint32_t size = g_state.thread_queue_size.load(std::memory_order_relaxed);
-                m_tq = std::make_shared<ThreadQueue>(size);
+                m_tq = std::make_shared<ThreadQueue>(size, m_custom_name);
                 m_logger->register_buf(m_tq);
             } else {
                 m_tq.reset();
@@ -1095,6 +1151,7 @@ class ThreadBuffer {
 
     std::shared_ptr<ThreadQueue> m_tq;
     std::shared_ptr<NanoLogger> m_logger;
+    std::string m_custom_name;
     uint64_t m_gen = 0;
 };
 
@@ -1205,6 +1262,10 @@ inline void set_overflow_policy(OverflowPolicy policy) {
 
 inline OverflowPolicy overflow_policy() {
     return static_cast<OverflowPolicy>(detail::g_state.overflow_policy.load(std::memory_order_acquire));
+}
+
+inline void set_thread_name(std::string_view name) {
+    detail::get_tls_buffer().set_name(name);
 }
 
 inline void set_log_level(LogLevel level) {
