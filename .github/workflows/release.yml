@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v2.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            is_windows: false
+          - os: windows-latest
+            is_windows: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run CTest
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify Standalone Header (Linux)
+        if: ${{ !matrix.is_windows }}
+        run: |
+          mkdir -p /tmp/standalone_header_check
+          cp nanolog.hpp /tmp/standalone_header_check/
+          cat << 'EOF' > /tmp/standalone_header_check/smoke.cpp
+          #include "nanolog.hpp"
+          int main() {
+              static_assert(NANOLOG_VERSION_MAJOR == 2);
+              nanolog::initialize("/tmp/standalone_header_check/logs", "smoke", 1, 2, 1);
+              LOG_INFO << "standalone_stream" << 42;
+              LOG_INFO_FMT("standalone_fmt {}", "ok");
+              nanolog::flush();
+              nanolog::shutdown();
+              return 0;
+          }
+          EOF
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread /tmp/standalone_header_check/smoke.cpp -o /tmp/standalone_header_check/smoke
+          /tmp/standalone_header_check/smoke
+          test -f /tmp/standalone_header_check/logs/smoke.1.txt
+          rm -rf /tmp/standalone_header_check
+
+      - name: Verify Standalone Header (Windows)
+        if: ${{ matrix.is_windows }}
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "standalone_header_check"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item nanolog.hpp -Destination $dir
+          $smokeLines = @(
+            '#include "nanolog.hpp"',
+            'int main() {',
+            '    static_assert(NANOLOG_VERSION_MAJOR == 2);',
+            '    nanolog::initialize("logs", "smoke", 1, 2, 1);',
+            '    LOG_INFO << "standalone_stream" << 42;',
+            '    LOG_INFO_FMT("standalone_fmt {}", "ok");',
+            '    nanolog::flush();',
+            '    nanolog::shutdown();',
+            '    return 0;',
+            '}'
+          )
+          Set-Content -Encoding UTF8 -Path (Join-Path $dir "smoke.cpp") -Value $smokeLines
+          $cmakeLines = @(
+            'cmake_minimum_required(VERSION 3.20)',
+            'project(standalone_smoke CXX)',
+            'set(CMAKE_CXX_STANDARD 20)',
+            'set(CMAKE_CXX_STANDARD_REQUIRED ON)',
+            'add_executable(smoke smoke.cpp)',
+            'if(MSVC)',
+            '  target_compile_options(smoke PRIVATE /W4 /utf-8 /Zc:preprocessor)',
+            'endif()'
+          )
+          Set-Content -Encoding UTF8 -Path (Join-Path $dir "CMakeLists.txt") -Value $cmakeLines
+          cmake -S $dir -B (Join-Path $dir "b")
+          cmake --build (Join-Path $dir "b") --config Release
+          Push-Location $dir
+          & (Join-Path $dir "b\Release\smoke.exe")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "logs\smoke.1.txt")) { exit 1 }
+          Pop-Location
+          Remove-Item -Recurse -Force $dir
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare Release Notes
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - << 'PY'
+          import os, pathlib, re, textwrap
+
+          tag = os.environ["TAG_NAME"].strip()
+          repo = os.environ["REPO"].strip()
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^##\s+\[{re.escape(tag)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pattern.search(changelog)
+          body = m.group(1).strip() if m else f"发布版本 {tag}"
+          body = re.sub(r"\n+---\s*$", "", body)
+
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/nanolog.hpp"
+          footer = textwrap.dedent(f"""
+          ---
+
+          ### 快速引入（单头文件 `nanolog.hpp`）
+
+          本 Release 直接附带独立的单头文件 [`nanolog.hpp`]({download_url})，无需构建依赖，放入项目并启用 **C++20** 即可使用：
+
+          ```bash
+          curl -L -o nanolog.hpp {download_url}
+          ```
+          """).strip()
+
+          pathlib.Path("release_notes.md").write_text(f"{body}\n\n{footer}\n", encoding="utf-8")
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          body_path: release_notes.md
+          files: nanolog.hpp

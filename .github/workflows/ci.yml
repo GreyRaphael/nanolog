@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC (Release)
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            is_windows: false
+          - name: Linux Clang (Release)
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            is_windows: false
+          - name: Windows MSVC (Release)
+            os: windows-latest
+            is_windows: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (Linux)
+        if: ${{ !matrix.is_windows }}
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+
+      - name: Configure (Windows)
+        if: ${{ matrix.is_windows }}
+        run: cmake -B build
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run CTest
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Smoke Test (Linux)
+        if: ${{ !matrix.is_windows }}
+        run: |
+          BIN="$PWD/build/main"
+          mkdir -p /tmp/nanolog_smoke
+          (cd /tmp/nanolog_smoke && "$BIN")
+          ls -lh /tmp/nanolog_smoke/log
+          rm -rf /tmp/nanolog_smoke
+
+      - name: Smoke Test (Windows)
+        if: ${{ matrix.is_windows }}
+        shell: pwsh
+        run: |
+          $bin = Join-Path $PWD "build\Release\main.exe"
+          $tmp = Join-Path $env:RUNNER_TEMP "nanolog_smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Push-Location $tmp
+          & $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem -Path "log"
+          Pop-Location
+          Remove-Item -Recurse -Force $tmp
+
+  sanitizers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC ASan+UBSan
+            cc: gcc
+            cxx: g++
+            flags: "-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g"
+            disable_aslr: false
+          - name: Linux Clang TSan
+            cc: clang
+            cxx: clang++
+            flags: "-fsanitize=thread -fno-omit-frame-pointer -O1 -g"
+            disable_aslr: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run CTest
+        run: |
+          if [ "${{ matrix.disable_aslr }}" = "true" ]; then
+            setarch x86_64 -R ctest --test-dir build --output-on-failure
+          else
+            ctest --test-dir build --output-on-failure
+          fi

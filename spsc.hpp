@@ -1,4 +1,8 @@
 #pragma once
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 #include <atomic>
 #include <cstdint>
 #include <new>  // std::align_val_t
@@ -90,7 +94,7 @@ class SPSCVarQueueStack {
         }
 
         // 2. 写入当前消息大小 (Release 语义确保数据可见性)
-        std::atomic_ref<uint16_t>(current_msg.size).store(p.pending_size, std::memory_order_release);
+        std::atomic_ref<uint16_t>(current_msg.size).store(static_cast<uint16_t>(p.pending_size), std::memory_order_release);
 
         // 3. 更新索引
         p.write_idx_cache = (next_idx == BLK_CNT) ? 0 : next_idx;
@@ -167,6 +171,10 @@ class SPSCVarQueueStack {
         uint32_t read_idx_cache = 0;
     } c;
 };
+
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 
 class SPSCVarQueueHeap {
@@ -290,7 +298,7 @@ class SPSCVarQueueHeap {
         }
 
         // 2. 写入当前消息大小 (Release 语义确保数据可见性)
-        std::atomic_ref<uint16_t>(current_msg.size).store(p.pending_size, std::memory_order_release);
+        std::atomic_ref<uint16_t>(current_msg.size).store(static_cast<uint16_t>(p.pending_size), std::memory_order_release);
 
         // 3. 更新索引
         p.write_idx_cache = (next_idx == blk_cnt) ? 0 : next_idx;
@@ -369,3 +377,7 @@ class SPSCVarQueueHeap {
         uint32_t read_idx_cache = 0;
     } c;
 };
+
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif

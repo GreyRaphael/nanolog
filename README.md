@@ -1,15 +1,24 @@
 # header-only c++20 cross-platform nanolog
 
+[![CI](https://github.com/GreyRaphael/nanolog/actions/workflows/ci.yml/badge.svg)](https://github.com/GreyRaphael/nanolog/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/GreyRaphael/nanolog)](https://github.com/GreyRaphael/nanolog/releases/latest)
+
 ## features
 
-1. header-only, just use `nanolog.hpp`
+1. header-only, just drop [`nanolog.hpp`](https://github.com/GreyRaphael/nanolog/releases/latest/download/nanolog.hpp) into your project
 2. c++20 support (`LOG_INFO` stream style & `LOG_INFO_FMT` compile-time `std::format` style)
-3. cross-platform: Linux & Windows tested
+3. cross-platform: Linux (GCC/Clang) & Windows (MSVC) tested in CI
 4. log file rotating, explicit `flush()` / `shutdown()` & `dropped_count()`
 
 Based on [NanoLog](https://github.com/Iyengar111/NanoLog) and [nanolog](https://github.com/qicosmos/nanolog)
 
-## examples
+## quick start
+
+Download the single header from the [latest release](https://github.com/GreyRaphael/nanolog/releases/latest):
+
+```bash
+curl -L -o nanolog.hpp https://github.com/GreyRaphael/nanolog/releases/latest/download/nanolog.hpp
+```
 
 ```cpp
 #include "nanolog.hpp"

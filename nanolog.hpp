@@ -1,4 +1,14 @@
 #pragma once
+#define NANOLOG_VERSION_MAJOR 2
+#define NANOLOG_VERSION_MINOR 0
+#define NANOLOG_VERSION_PATCH 0
+#define NANOLOG_VERSION "2.0.0"
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -616,7 +626,10 @@ class FileWriter {
 
    private:
     static std::FILE *open_file(const std::filesystem::path &p) {
-#ifdef _WIN32
+#ifdef _MSC_VER
+        std::FILE *fp = nullptr;
+        return (_wfopen_s(&fp, p.c_str(), L"wb") == 0) ? fp : nullptr;
+#elif defined(_WIN32)
         return _wfopen(p.c_str(), L"wb");
 #else
         return std::fopen(p.c_str(), "wb");
@@ -1071,3 +1084,7 @@ inline LifetimeGuard g_lifetime_guard;
 #define LOG_INFO_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::INFO, FMT __VA_OPT__(, ) __VA_ARGS__)
 #define LOG_WARN_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::WARN, FMT __VA_OPT__(, ) __VA_ARGS__)
 #define LOG_CRIT_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::CRIT, FMT __VA_OPT__(, ) __VA_ARGS__)
+
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif

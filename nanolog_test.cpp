@@ -80,7 +80,8 @@ void test_types_and_truncation() {
     LOG_INFO << "long_prefix" << long_str;
     LOG_INFO << "after_long" << 777;
 
-    if (true)
+    const bool branch_cond = true;
+    if (branch_cond)
         LOG_INFO << "if_branch_ok";
     else
         LOG_WARN << "if_branch_bad";
@@ -232,7 +233,8 @@ void test_fmt_macro() {
     LOG_WARN_FMT("ptr_null={}", nullptr);
     LOG_CRIT_FMT("long={}", long_s);
 
-    if (true)
+    const bool branch_cond = true;
+    if (branch_cond)
         LOG_INFO_FMT("branch_fmt {}", 7);
     else
         LOG_WARN_FMT("branch_bad {}", 8);
