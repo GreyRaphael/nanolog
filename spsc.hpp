@@ -25,13 +25,9 @@ class SPSCVarQueueStack {
     static constexpr uint32_t BLK_CNT = Bytes / BLK_SIZE;
 
     // 解决虚假共享的对齐长度
-#ifdef __cpp_lib_hardware_interference_size
-    static constexpr size_t CacheLine = std::hardware_destructive_interference_size;
-#else
     static constexpr size_t CacheLine = 64;
-#endif
 
-    SPSCVarQueueStack() = default;
+    SPSCVarQueueStack() { blk[0].size = 0; }
 
     // 禁止拷贝
     SPSCVarQueueStack(const SPSCVarQueueStack&) = delete;
@@ -42,6 +38,9 @@ class SPSCVarQueueStack {
      * @return 返回 Header 指针，若空间不足返回 nullptr
      */
     [[nodiscard]] MsgHeader* alloc(uint16_t data_size) {
+        if (data_size > static_cast<uint16_t>(0xFFFFu - sizeof(MsgHeader))) {
+            return nullptr;
+        }
         const uint32_t total_size = data_size + sizeof(MsgHeader);
         const uint32_t blk_needed = (total_size + BLK_SIZE - 1) / BLK_SIZE;
 
@@ -122,7 +121,7 @@ class SPSCVarQueueStack {
      */
     void pop() {
         // 注意：pop 必须基于 front 确定的位置
-        uint16_t s = blk[c.read_idx_cache].size;
+        uint16_t s = std::atomic_ref<uint16_t>(blk[c.read_idx_cache].size).load(std::memory_order_relaxed);
         uint32_t blk_sz = (s + BLK_SIZE - 1) / BLK_SIZE;
 
         c.read_idx_cache += blk_sz;
@@ -187,11 +186,7 @@ class SPSCVarQueueHeap {
     static constexpr uint32_t BLK_SIZE = sizeof(MsgHeader);
 
     // 解决虚假共享的对齐长度
-#ifdef __cpp_lib_hardware_interference_size
-    static constexpr size_t CacheLine = std::hardware_destructive_interference_size;
-#else
     static constexpr size_t CacheLine = 64;
-#endif
 
     /**
      * @brief 构造函数
@@ -246,6 +241,9 @@ class SPSCVarQueueHeap {
      * @brief 生产者分配空间
      */
     [[nodiscard]] MsgHeader* alloc(uint16_t data_size) {
+        if (data_size > static_cast<uint16_t>(0xFFFFu - sizeof(MsgHeader))) {
+            return nullptr;
+        }
         const uint32_t total_size = data_size + sizeof(MsgHeader);
         const uint32_t blk_needed = (total_size + BLK_SIZE - 1) / BLK_SIZE;
 
@@ -330,7 +328,7 @@ class SPSCVarQueueHeap {
      */
     void pop() {
         // 注意：pop 必须基于 front 确定的位置
-        uint16_t s = blk[c.read_idx_cache].size;
+        uint16_t s = std::atomic_ref<uint16_t>(blk[c.read_idx_cache].size).load(std::memory_order_relaxed);
         uint32_t blk_sz = (s + BLK_SIZE - 1) / BLK_SIZE;
 
         c.read_idx_cache += blk_sz;
