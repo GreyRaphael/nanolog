@@ -10,7 +10,7 @@
 3. **4 级精简日志 + 编译期零开销裁剪**：支持 `DEBUG` / `INFO` / `WARN` / `ERR` 四级日志，以及通过 `NANOLOG_ACTIVE_LEVEL`（含 `NANOLOG_LEVEL_OFF`）在编译期彻底剔除低级别日志
 4. **按日期切分 + 重启续写**：输出格式为 `<name>.YYYY-MM-DD.<index>.txt`，通过 `max_files_per_day` 限制**单日**最大文件数并循环覆盖，跨 0 点自动切新文件且重启不覆盖已有日志
 5. **溢出控制与线程标识**：支持 `OverflowPolicy::DROP` / `OverflowPolicy::BLOCK` 两种背压策略、丢日志计数与日志内 `[WARN][nanolog] dropped ...` 告警、真实 OS TID 与自定义 `set_thread_name()`
-6. **跨平台与 CMake 集成**：CI 验证 Linux (GCC / Clang) 与 Windows (MSVC)，提供 `nanolog::nanolog` `INTERFACE` target
+6. **跨平台与编译器兼容性**：支持 **GCC 11.4+ / Clang 15+ / MSVC 2022+**（C++20）与 CMake `nanolog::nanolog`；在带 `<format>` 的环境（GCC 13+ / Clang 17+ / MSVC 2022+）自动启用 `LOG_*_FMT`，在 GCC 11.4 / 12 等无 `<format>` 环境下自动平滑降级（`NANOLOG_HAS_STD_FORMAT == 0`），保留全部流式日志与其余特性
 
 Based on [NanoLog](https://github.com/Iyengar111/NanoLog) and [nanolog](https://github.com/qicosmos/nanolog)
 
@@ -29,6 +29,10 @@ curl -L -o nanolog.hpp https://github.com/GreyRaphael/nanolog/releases/latest/do
 ```bash
 g++ -std=c++20 -O2 -pthread your_app.cpp -o your_app
 ```
+
+> **编译器要求**：最低支持 **GCC 11.4+ / Clang 15+ / MSVC 2022+**（需启用 C++20）。
+> - 当标准库提供完整 `<format>`（`__cpp_lib_format >= 202106L`，如 GCC 13+ / Clang 17+ / MSVC 2022+）时，自动定义 `NANOLOG_HAS_STD_FORMAT = 1` 并启用 `LOG_*_FMT` 宏。
+> - 在 GCC 11.4 / 12 等缺少 `<format>` 或 `<chrono>` 时区库的环境下，头文件自动降级为 `NANOLOG_HAS_STD_FORMAT = 0`（也可手动定义 `-DNANOLOG_HAS_STD_FORMAT=0`），`LOG_DEBUG` / `LOG_INFO` / `LOG_WARN` / `LOG_ERR` 流式接口、按日期滚动、线程命名与溢出策略等全部功能均正常可用。
 
 ### 方式二：CMake `FetchContent`
 

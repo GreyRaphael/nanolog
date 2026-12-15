@@ -18,8 +18,23 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#ifndef NANOLOG_HAS_STD_FORMAT
+#ifdef __has_include
+#if __has_include(<format>)
 #include <format>
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202106L
+#define NANOLOG_HAS_STD_FORMAT 1
+#endif
+#endif
+#endif
+#ifndef NANOLOG_HAS_STD_FORMAT
+#define NANOLOG_HAS_STD_FORMAT 0
+#endif
+#elif NANOLOG_HAS_STD_FORMAT
+#include <format>
+#endif
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -110,7 +125,7 @@ inline void write_log_header(char *dst, const LogSite *site) {
 
 class TimestampCache {
    public:
-    TimestampCache() : m_tz(std::chrono::current_zone()) {}
+    TimestampCache() = default;
 
     void append(std::string &out, int64_t ts_ns) {
         int64_t sec = 0;
@@ -146,6 +161,14 @@ class TimestampCache {
         return static_cast<uint32_t>(nsec);
     }
 
+    static bool to_local_tm(std::time_t t, std::tm &out) {
+#if defined(_WIN32)
+        return ::localtime_s(&out, &t) == 0;
+#else
+        return ::localtime_r(&t, &out) != nullptr;
+#endif
+    }
+
     void ensure_cached(int64_t sec) {
         if (!m_has_cached || sec != m_cached_sec) [[unlikely]] {
             update_cache(sec);
@@ -153,19 +176,46 @@ class TimestampCache {
     }
 
     void update_cache(int64_t sec) {
-        const auto tp = std::chrono::sys_seconds{std::chrono::seconds{sec}};
-        const std::chrono::zoned_time zt{m_tz, tp};
-        auto it = std::format_to(m_prefix, "[{:%F %T}.", zt);
-        if (it - m_prefix != 21) {
+        std::tm tm_buf{};
+        const std::time_t t = static_cast<std::time_t>(sec);
+        bool ok = (static_cast<int64_t>(t) == sec) && to_local_tm(t, tm_buf);
+        const int y = ok ? (tm_buf.tm_year + 1900) : 0;
+        const int mo = ok ? (tm_buf.tm_mon + 1) : 0;
+        const int d = ok ? tm_buf.tm_mday : 0;
+        const int h = ok ? tm_buf.tm_hour : 0;
+        const int mi = ok ? tm_buf.tm_min : 0;
+        const int s = ok ? tm_buf.tm_sec : 0;
+        ok = ok && y >= 0 && y <= 9999 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 &&
+             h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && s >= 0 && s <= 60;
+
+        if (!ok) {
             std::memcpy(m_prefix, "[0000-00-00 00:00:00.", 21);
+        } else {
+            auto put2 = [](char *dst, int v) {
+                dst[0] = static_cast<char>('0' + (v / 10));
+                dst[1] = static_cast<char>('0' + (v % 10));
+            };
+            m_prefix[0] = '[';
+            put2(m_prefix + 1, y / 100);
+            put2(m_prefix + 3, y % 100);
+            m_prefix[5] = '-';
+            put2(m_prefix + 6, mo);
+            m_prefix[8] = '-';
+            put2(m_prefix + 9, d);
+            m_prefix[11] = ' ';
+            put2(m_prefix + 12, h);
+            m_prefix[14] = ':';
+            put2(m_prefix + 15, mi);
+            m_prefix[17] = ':';
+            put2(m_prefix + 18, s);
+            m_prefix[20] = '.';
         }
         m_cached_sec = sec;
         m_has_cached = true;
     }
 
-    const std::chrono::time_zone *m_tz = nullptr;
     int64_t m_cached_sec = 0;
-    char m_prefix[32]{};
+    char m_prefix[24]{};
     bool m_has_cached = false;
 };
 
@@ -200,6 +250,7 @@ inline size_t write_len_prefixed_str(char *dst, size_t avail, std::string_view s
     return kMeta + max_chars;
 }
 
+#if NANOLOG_HAS_STD_FORMAT
 template <typename T>
 struct FmtArgTraits {
     using Decayed = std::decay_t<T>;
@@ -306,6 +357,7 @@ inline void decode_fmt_args(std::string &out, const char *p, const char *end, co
             vals);
     }
 }
+#endif
 
 class SPSCVarQueueHeap {
    public:
@@ -1197,6 +1249,7 @@ inline ThreadBuffer &get_tls_buffer() {
     return tb;
 }
 
+#if NANOLOG_HAS_STD_FORMAT
 template <typename... Args>
 inline void log_fmt(const LogSite *site, const Args &...args) {
     ThreadBuffer &tb = get_tls_buffer();
@@ -1221,6 +1274,7 @@ inline void log_fmt(const LogSite *site, const Args &...args) {
         tb.commit(static_cast<uint32_t>(cursor - dst));
     }
 }
+#endif
 
 template <typename Maker>
 inline void reinit_logger(uint32_t queue_mb, Maker &&make_logger) {
@@ -1340,6 +1394,7 @@ inline LifetimeGuard g_lifetime_guard;
                                          return &site;                                                        \
                                      }(__func__))
 
+#if NANOLOG_HAS_STD_FORMAT
 #define NANO_LOG_FMT(LEVEL, FMT, ...)                                                                        \
     do {                                                                                                     \
         if (nanolog::is_logged(LEVEL)) {                                                                     \
@@ -1360,6 +1415,7 @@ inline LifetimeGuard g_lifetime_guard;
             }(__func__ __VA_OPT__(, ) __VA_ARGS__);                                                          \
         }                                                                                                    \
     } while (0)
+#endif
 
 #ifdef _MSC_VER
 #define NANO_LOG_DISABLED                                                                                     \
@@ -1372,34 +1428,50 @@ inline LifetimeGuard g_lifetime_guard;
 
 #if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_DEBUG
 #define LOG_DEBUG NANO_LOG(nanolog::LogLevel::DEBUG)
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_DEBUG_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::DEBUG, FMT __VA_OPT__(, ) __VA_ARGS__)
+#endif
 #else
 #define LOG_DEBUG NANO_LOG_DISABLED
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_DEBUG_FMT(FMT, ...) ((void)0)
+#endif
 #endif
 
 #if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_INFO
 #define LOG_INFO NANO_LOG(nanolog::LogLevel::INFO)
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_INFO_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::INFO, FMT __VA_OPT__(, ) __VA_ARGS__)
+#endif
 #else
 #define LOG_INFO NANO_LOG_DISABLED
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_INFO_FMT(FMT, ...) ((void)0)
+#endif
 #endif
 
 #if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_WARN
 #define LOG_WARN NANO_LOG(nanolog::LogLevel::WARN)
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_WARN_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::WARN, FMT __VA_OPT__(, ) __VA_ARGS__)
+#endif
 #else
 #define LOG_WARN NANO_LOG_DISABLED
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_WARN_FMT(FMT, ...) ((void)0)
+#endif
 #endif
 
 #if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_ERR
 #define LOG_ERR NANO_LOG(nanolog::LogLevel::ERR)
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_ERR_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::ERR, FMT __VA_OPT__(, ) __VA_ARGS__)
+#endif
 #else
 #define LOG_ERR NANO_LOG_DISABLED
+#if NANOLOG_HAS_STD_FORMAT
 #define LOG_ERR_FMT(FMT, ...) ((void)0)
+#endif
 #endif
 
 #ifdef _MSC_VER

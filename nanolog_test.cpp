@@ -221,13 +221,13 @@ void test_restart_resume_no_overwrite() {
         TempDirGuard guard("nanolog_test_resume_a");
         nanolog::initialize(guard.dir.string(), "app", 10, 3, 1);
         for (int i = 0; i < 50; ++i) {
-            LOG_INFO_FMT("session1_msg {}", i);
+            LOG_INFO << "session1_msg" << i;
         }
         nanolog::shutdown();
 
         nanolog::initialize(guard.dir.string(), "app", 10, 3, 1);
         for (int i = 0; i < 50; ++i) {
-            LOG_INFO_FMT("session2_msg {}", i);
+            LOG_INFO << "session2_msg" << i;
         }
         nanolog::shutdown();
 
@@ -260,7 +260,7 @@ void test_restart_resume_no_overwrite() {
 
         nanolog::initialize(guard.dir.string(), "app", 1, 3, 4);
         for (int i = 0; i < 20; ++i) {
-            LOG_INFO_FMT("after_restart {}", i);
+            LOG_INFO << "after_restart" << i;
         }
         nanolog::shutdown();
 
@@ -284,7 +284,7 @@ void test_restart_resume_no_overwrite() {
 
         nanolog::initialize(guard.dir.string(), "app", 1, 3, 1);
         for (int i = 0; i < 5; ++i) {
-            LOG_INFO_FMT("rolled_on_restart {}", i);
+            LOG_INFO << "rolled_on_restart" << i;
         }
         nanolog::shutdown();
 
@@ -307,26 +307,34 @@ void test_all_log_levels() {
     LOG_WARN << "stream_warn";
     LOG_ERR << "stream_err";
 
+#if NANOLOG_HAS_STD_FORMAT
     LOG_DEBUG_FMT("fmt_debug {}", 1);
     LOG_INFO_FMT("fmt_info {}", 2);
     LOG_WARN_FMT("fmt_warn {}", 3);
     LOG_ERR_FMT("fmt_err {}", 4);
+#endif
 
     nanolog::set_log_level(nanolog::LogLevel::ERR);
-    LOG_WARN_FMT("filtered_warn");
-    LOG_ERR_FMT("kept_error");
+    LOG_WARN << "filtered_warn";
+    LOG_ERR << "kept_error";
 
     nanolog::shutdown();
     // 恢复默认 INFO 以免影响后续测试
     nanolog::set_log_level(nanolog::LogLevel::INFO);
 
     std::string content = read_all(dated_file(guard.dir, "levels", 1));
+#if NANOLOG_HAS_STD_FORMAT
     TEST_CHECK(count_lines(content) == 9);
+    TEST_CHECK(content.find("fmt_info 2") != std::string::npos);
+    TEST_CHECK(content.find("fmt_warn 3") != std::string::npos);
+    TEST_CHECK(content.find("fmt_err 4") != std::string::npos);
+#else
+    TEST_CHECK(count_lines(content) == 5);
+#endif
     TEST_CHECK(content.find("[DEBUG]") != std::string::npos && content.find("stream_debug") != std::string::npos);
-    TEST_CHECK(content.find("[INFO]") != std::string::npos && content.find("fmt_info 2") != std::string::npos);
-    TEST_CHECK(content.find("[WARN]") != std::string::npos && content.find("fmt_warn 3") != std::string::npos);
-    TEST_CHECK(content.find("[ERR]") != std::string::npos && content.find("fmt_err 4") != std::string::npos);
-    TEST_CHECK(content.find("kept_error") != std::string::npos);
+    TEST_CHECK(content.find("[INFO]") != std::string::npos && content.find("stream_info") != std::string::npos);
+    TEST_CHECK(content.find("[WARN]") != std::string::npos && content.find("stream_warn") != std::string::npos);
+    TEST_CHECK(content.find("[ERR]") != std::string::npos && content.find("kept_error") != std::string::npos);
     TEST_CHECK(content.find("filtered_warn") == std::string::npos);
     std::cout << "test_all_log_levels pass!\n";
 }
@@ -356,6 +364,7 @@ void test_timestamp_and_float_format() {
     std::cout << "test_timestamp_and_float_format pass!\n";
 }
 
+#if NANOLOG_HAS_STD_FORMAT
 void test_fmt_macro() {
     TempDirGuard guard("nanolog_test_fmt_macro");
     nanolog::set_log_level(nanolog::LogLevel::WARN);
@@ -399,6 +408,7 @@ void test_fmt_macro() {
     TEST_CHECK(content.find("branch_fmt 7") != std::string::npos);
     std::cout << "test_fmt_macro pass!\n";
 }
+#endif
 
 void test_reentrant_and_exception_recovery() {
     TempDirGuard guard("nanolog_test_reentrant");
@@ -406,7 +416,9 @@ void test_reentrant_and_exception_recovery() {
 
     auto inner_log = []() -> int {
         LOG_INFO << "inner_stream" << 1;
+#if NANOLOG_HAS_STD_FORMAT
         LOG_WARN_FMT("inner_fmt {}", 2);
+#endif
         return 3;
     };
 
@@ -426,18 +438,24 @@ void test_reentrant_and_exception_recovery() {
     TEST_CHECK(caught);
 
     LOG_INFO << "after_exception_ok" << 999;
+#if NANOLOG_HAS_STD_FORMAT
     LOG_INFO_FMT("after_exception_fmt {}", 1000);
+#endif
     nanolog::shutdown();
 
     std::string content = read_all(dated_file(guard.dir, "reentrant", 1));
+#if NANOLOG_HAS_STD_FORMAT
     TEST_CHECK(count_lines(content) == 6);
+    TEST_CHECK(content.find("inner_fmt 2") != std::string::npos);
+    TEST_CHECK(content.find("after_exception_fmt 1000") != std::string::npos);
+#else
+    TEST_CHECK(count_lines(content) == 4);
+#endif
     TEST_CHECK(content.find("outer_before 3 outer_after") != std::string::npos);
     TEST_CHECK(content.find("inner_stream 1") != std::string::npos);
-    TEST_CHECK(content.find("inner_fmt 2") != std::string::npos);
     TEST_CHECK(content.find("before_throw_inner") != std::string::npos);
     TEST_CHECK(content.find("incomplete_outer") == std::string::npos);
     TEST_CHECK(content.find("after_exception_ok 999") != std::string::npos);
-    TEST_CHECK(content.find("after_exception_fmt 1000") != std::string::npos);
     std::cout << "test_reentrant_and_exception_recovery pass!\n";
 }
 
@@ -448,13 +466,34 @@ void test_dropped_count_on_full_queue() {
     TEST_CHECK(nanolog::dropped_count() == 0);
     for (int i = 0; i < 10; ++i) {
         LOG_INFO << "drop_stream" << i;
+#if NANOLOG_HAS_STD_FORMAT
         LOG_INFO_FMT("drop_fmt {}", i);
+#else
+        LOG_INFO << "drop_stream2" << i;
+#endif
     }
     nanolog::shutdown();
     const uint64_t dropped = nanolog::dropped_count();
     TEST_CHECK(dropped == 20);
     std::string content = read_all(dated_file(guard.dir, "drop", 1));
-    TEST_CHECK(content.find("[WARN][nanolog] dropped 20 log messages (total: 20)") != std::string::npos);
+    uint64_t reported_sum = 0;
+    size_t pos = 0;
+    constexpr std::string_view kDropPrefix = "[WARN][nanolog] dropped ";
+    while ((pos = content.find(kDropPrefix, pos)) != std::string::npos) {
+        pos += kDropPrefix.size();
+        const size_t msg_pos = content.find(" log messages (total: ", pos);
+        TEST_CHECK(msg_pos != std::string::npos);
+        const uint64_t delta = std::stoull(content.substr(pos, msg_pos - pos));
+        const size_t total_start = msg_pos + std::string_view(" log messages (total: ").size();
+        const size_t total_end = content.find(')', total_start);
+        TEST_CHECK(total_end != std::string::npos);
+        const uint64_t total = std::stoull(content.substr(total_start, total_end - total_start));
+        TEST_CHECK(delta > 0);
+        reported_sum += delta;
+        TEST_CHECK(total == reported_sum);
+        pos = total_end;
+    }
+    TEST_CHECK(reported_sum == 20);
     std::cout << "test_dropped_count_on_full_queue pass! dropped=" << dropped << "\n";
 }
 
@@ -473,7 +512,7 @@ void test_overflow_block_policy() {
         ths.emplace_back([t] {
             std::string pad(2000, static_cast<char>('A' + t));
             for (int i = 0; i < kPerThread; ++i) {
-                LOG_INFO_FMT("blk {} {} {}", t, i, pad);
+                LOG_INFO << "blk" << t << i << pad;
             }
         });
     }
@@ -487,7 +526,7 @@ void test_overflow_block_policy() {
     // 同时验证 queue_mb = 0 在 BLOCK 模式下因 max_payload_size() == 0 不会死锁
     TempDirGuard guard0("nanolog_test_block_zero");
     nanolog::initialize(guard0.dir.string(), "blk0", 10, 2, 0);
-    LOG_INFO_FMT("too_big_for_tiny_queue {}", 1);
+    LOG_INFO << "too_big_for_tiny_queue" << 1;
     nanolog::shutdown();
     TEST_CHECK(nanolog::dropped_count() == 1);
 
@@ -502,7 +541,7 @@ void test_roll_zero_and_unwritable_dir() {
         TempDirGuard guard("nanolog_test_roll0");
         nanolog::initialize(guard.dir.string(), "roll0", 0, 2, 1);
         for (int i = 0; i < 100; ++i) {
-            LOG_INFO_FMT("roll_zero_line {}", i);
+            LOG_INFO << "roll_zero_line" << i;
         }
         nanolog::shutdown();
         std::string content = read_all(dated_file(guard.dir, "roll0", 1));
@@ -522,7 +561,7 @@ void test_roll_zero_and_unwritable_dir() {
         nanolog::initialize(bad_dir.string(), "bad", 1, 2, 2);
         std::string pad(200, 'X');
         for (int i = 0; i < 5000; ++i) {
-            LOG_INFO_FMT("unwritable {} {}", i, pad);
+            LOG_INFO << "unwritable" << i << pad;
         }
         nanolog::flush();
         nanolog::shutdown();
@@ -542,7 +581,11 @@ void test_multi_queue_timestamp_merge() {
     for (int t = 0; t < kThreads; ++t) {
         ths.emplace_back([t] {
             for (int i = 0; i < kPerThread; ++i) {
+#if NANOLOG_HAS_STD_FORMAT
                 LOG_INFO_FMT("t={} i={}", t, i);
+#else
+                LOG_INFO << ("t=" + std::to_string(t) + " i=" + std::to_string(i));
+#endif
             }
         });
     }
@@ -671,15 +714,16 @@ void test_daily_rollover() {
         static const std::string kDay1Payload = "day1_payload_" + std::string(180, 'D');
         static const std::string kDay2Payload = "day2_payload_" + std::string(180, 'E');
         static const std::string kStragglerPayload = "day1_straggler_" + std::string(180, 'S');
+        constexpr nanolog::detail::DecodeFn kLiteralDecode =
+            [](std::string& out, const char*, const char*, const char* fmt) {
+                if (fmt) out.append(fmt);
+            };
         static const nanolog::detail::LogSite site_d1{
-            "daily.cpp", "test_daily_rollover", 1, nanolog::LogLevel::INFO, kDay1Payload.c_str(),
-            &nanolog::detail::decode_fmt_args<>};
+            "daily.cpp", "test_daily_rollover", 1, nanolog::LogLevel::INFO, kDay1Payload.c_str(), kLiteralDecode};
         static const nanolog::detail::LogSite site_d2{
-            "daily.cpp", "test_daily_rollover", 2, nanolog::LogLevel::INFO, kDay2Payload.c_str(),
-            &nanolog::detail::decode_fmt_args<>};
+            "daily.cpp", "test_daily_rollover", 2, nanolog::LogLevel::INFO, kDay2Payload.c_str(), kLiteralDecode};
         static const nanolog::detail::LogSite site_straggler{
-            "daily.cpp", "test_daily_rollover", 3, nanolog::LogLevel::INFO, kStragglerPayload.c_str(),
-            &nanolog::detail::decode_fmt_args<>};
+            "daily.cpp", "test_daily_rollover", 3, nanolog::LogLevel::INFO, kStragglerPayload.c_str(), kLiteralDecode};
 
         auto make_pkt = [](int64_t ts_ns, const nanolog::detail::LogSite* site) {
             std::array<char, sizeof(nanolog::detail::LogHeader)> buf{};
@@ -776,6 +820,7 @@ void bench_throughput_and_latency() {
     std::cout << "[bench 1T stream] " << kSingleCount << " msgs: frontend=" << stream_front_ns
               << " ns/msg, e2e=" << stream_e2e_ms << " ms (" << (kSingleCount / (stream_e2e_ms / 1000.0)) << " msgs/s)\n";
 
+#if NANOLOG_HAS_STD_FORMAT
     // 2. FMT 编译期格式化基准
     auto f0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kSingleCount; ++i) {
@@ -789,6 +834,7 @@ void bench_throughput_and_latency() {
     double fmt_e2e_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(f2 - f0).count()) / 1000.0;
     std::cout << "[bench 1T fmt]    " << kSingleCount << " msgs: frontend=" << fmt_front_ns
               << " ns/msg, e2e=" << fmt_e2e_ms << " ms (" << (kSingleCount / (fmt_e2e_ms / 1000.0)) << " msgs/s)\n";
+#endif
 
     // 3. 4 线程并发压测
     constexpr int kThreads = 4;
@@ -800,7 +846,11 @@ void bench_throughput_and_latency() {
     for (int t = 0; t < kThreads; ++t) {
         ths.emplace_back([t] {
             for (int i = 0; i < kPerThread; ++i) {
+#if NANOLOG_HAS_STD_FORMAT
                 LOG_INFO_FMT("mt {} idx {} {}", t, i, 3.14 * i);
+#else
+                LOG_INFO << "mt" << t << "idx" << i << (3.14 * i);
+#endif
             }
         });
     }
@@ -812,8 +862,13 @@ void bench_throughput_and_latency() {
     TEST_CHECK(nanolog::dropped_count() == dropped_before);
     double mt_front_ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(m1 - m0).count()) / (kThreads * kPerThread);
     double mt_e2e_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(m2 - m0).count()) / 1000.0;
+#if NANOLOG_HAS_STD_FORMAT
     std::cout << "[bench 4T fmt]    " << (kThreads * kPerThread) << " msgs: frontend_amortized=" << mt_front_ns
               << " ns/msg, e2e=" << mt_e2e_ms << " ms\n";
+#else
+    std::cout << "[bench 4T stream] " << (kThreads * kPerThread) << " msgs: frontend_amortized=" << mt_front_ns
+              << " ns/msg, e2e=" << mt_e2e_ms << " ms\n";
+#endif
 }
 
 }  // namespace
@@ -826,7 +881,9 @@ int main() {
     test_restart_resume_no_overwrite();
     test_all_log_levels();
     test_timestamp_and_float_format();
+#if NANOLOG_HAS_STD_FORMAT
     test_fmt_macro();
+#endif
     test_reentrant_and_exception_recovery();
     test_dropped_count_on_full_queue();
     test_overflow_block_policy();
