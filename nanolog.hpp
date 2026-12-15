@@ -26,6 +26,10 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#ifdef _MSC_VER
+#include <share.h>
+#include <wchar.h>
+#endif
 #include <string>
 #include <string_view>
 #include <thread>
@@ -627,8 +631,7 @@ class FileWriter {
    private:
     static std::FILE *open_file(const std::filesystem::path &p) {
 #ifdef _MSC_VER
-        std::FILE *fp = nullptr;
-        return (_wfopen_s(&fp, p.c_str(), L"wb") == 0) ? fp : nullptr;
+        return _wfsopen(p.c_str(), L"wb", _SH_DENYNO);
 #elif defined(_WIN32)
         return _wfopen(p.c_str(), L"wb");
 #else
