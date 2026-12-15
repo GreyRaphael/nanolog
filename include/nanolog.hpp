@@ -1,8 +1,8 @@
 #pragma once
 #define NANOLOG_VERSION_MAJOR 2
-#define NANOLOG_VERSION_MINOR 0
+#define NANOLOG_VERSION_MINOR 1
 #define NANOLOG_VERSION_PATCH 0
-#define NANOLOG_VERSION "2.0.0"
+#define NANOLOG_VERSION "2.1.0"
 
 #ifdef _MSC_VER
 #pragma warning(push)

@@ -41,7 +41,7 @@ include(FetchContent)
 FetchContent_Declare(
     nanolog
     GIT_REPOSITORY https://github.com/GreyRaphael/nanolog.git
-    GIT_TAG        v2.0.0
+    GIT_TAG        v2.1.0
 )
 FetchContent_MakeAvailable(nanolog)
 target_link_libraries(your_app PRIVATE nanolog::nanolog)

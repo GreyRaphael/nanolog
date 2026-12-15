@@ -1,5 +1,30 @@
 # 更新日志 (Changelog)
 
+## [v2.1.0] - 2026-12-15
+
+### 新增特性
+- **按日期切分日志文件**：输出文件名变为 `<name>.YYYY-MM-DD.<index>.txt`，跨 0 点自动切换到新日期的 `.1.txt`，历史日期文件不会被覆盖；`initialize()` 的 `max_files` 参数更名为 `max_files_per_day`，仅限制**当天**的最大文件数并循环复用。
+- **进程重启续写**：启动时扫描当天已有日志文件，未满则追加续写，已满则顺延到下一编号，不再覆盖历史日志。
+- **编译期日志级别裁剪**：支持 `DEBUG` / `INFO` / `WARN` / `ERR` 四级日志（`LOG_DEBUG` / `LOG_INFO` / `LOG_WARN` / `LOG_ERR` 及对应 `*_FMT` 宏），可通过 `NANOLOG_ACTIVE_LEVEL`（含 `NANOLOG_LEVEL_OFF`）在编译期彻底剔除低级别日志。
+- **队列溢出策略**：新增 `OverflowPolicy::DROP`（默认）/ `OverflowPolicy::BLOCK` 与 `set_overflow_policy()`；丢日志时在日志文件内追加 `[WARN][nanolog] dropped N log messages (total: M)` 告警。
+- **64KB 超长日志**：单条日志在 512B 栈上缓冲基础上支持动态扩容，最高 64KB，超出部分以 `...` 截断。
+- **真实线程 ID 与线程命名**：日志默认输出操作系统真实线程 ID（Linux 为 kernel TID），并新增 `nanolog::set_thread_name()` 自定义线程名。
+- **CMake 集成**：提供 `nanolog::nanolog` `INTERFACE` target，支持 `FetchContent` / `add_subdirectory` / `install`。
+
+### 兼容性改进
+- **兼容 GCC 11.4 / 12**：去除对 C++20 `<chrono>` 时区库的依赖；缺少标准库 `<format>` 时自动降级（`NANOLOG_HAS_STD_FORMAT == 0`），仅禁用 `LOG_*_FMT`，流式接口与其余功能完全可用。最低要求 **GCC 11.4+ / Clang 15+ / MSVC 2022+**。
+- CI 新增「GCC 无 `std::format`」矩阵项，持续保障降级路径可用。
+
+### 工程整理
+- 删除遗留的 `spsc.hpp` / `spsc_test.cpp`，项目重组为 `include/` + `examples/` + `tests/` 目录结构；README 补充 `OverflowPolicy`、按日期滚动说明与多个 Quick Start 示例。
+
+### 不兼容变更（从 v2.0.0 升级请注意）
+- 日志文件名新增日期段：`<name>.<index>.txt` → `<name>.YYYY-MM-DD.<index>.txt`。
+- 日志级别精简为四级：移除 `LOG_CRIT` / `LOG_CRIT_FMT`，请改用 `LOG_ERR` / `LOG_ERR_FMT`；错误级别在日志中显示为 `[ERR]`。
+- `initialize()` 的 `max_files` 更名为 `max_files_per_day`（位置参数调用不受影响，语义变为按天限制）。
+
+---
+
 ## [v2.0.0] - 2026-12-15
 
 ### 新增特性

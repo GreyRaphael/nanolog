@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20.0)
-project(nanolog VERSION 2.0.0 LANGUAGES CXX)
+project(nanolog VERSION 2.1.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
