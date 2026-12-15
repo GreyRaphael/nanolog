@@ -38,9 +38,29 @@
 #include <utility>
 #include <vector>
 
+#define NANOLOG_LEVEL_TRACE 0
+#define NANOLOG_LEVEL_DEBUG 1
+#define NANOLOG_LEVEL_INFO 2
+#define NANOLOG_LEVEL_WARN 3
+#define NANOLOG_LEVEL_ERROR 4
+#define NANOLOG_LEVEL_CRIT 5
+#define NANOLOG_LEVEL_OFF 6
+
+#ifndef NANOLOG_ACTIVE_LEVEL
+#define NANOLOG_ACTIVE_LEVEL NANOLOG_LEVEL_TRACE
+#endif
+
 namespace nanolog {
 
-enum class LogLevel : uint8_t { INFO, WARN, CRIT };
+enum class LogLevel : uint8_t {
+    TRACE = NANOLOG_LEVEL_TRACE,
+    DEBUG = NANOLOG_LEVEL_DEBUG,
+    INFO = NANOLOG_LEVEL_INFO,
+    WARN = NANOLOG_LEVEL_WARN,
+    ERR = NANOLOG_LEVEL_ERROR,
+    CRIT = NANOLOG_LEVEL_CRIT,
+    OFF = NANOLOG_LEVEL_OFF
+};
 
 // 单条日志最大长度
 constexpr size_t MAX_LOG_LINE_SIZE = 512;
@@ -467,7 +487,7 @@ class NanoLogLine {
 
         ts_cache.append(out, hdr.ts_ns);
 
-        static constexpr const char *level_strs[] = {"INFO", "WARN", "CRIT"};
+        static constexpr const char *level_strs[] = {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "CRIT"};
         const size_t lvl_idx = hdr.site ? static_cast<size_t>(hdr.site->level) : 99;
         const char *lvl_str = (lvl_idx < std::size(level_strs)) ? level_strs[lvl_idx] : "UNKN";
         const char *file = (hdr.site && hdr.site->file) ? hdr.site->file : "?";
@@ -1029,10 +1049,18 @@ inline void reinit_logger(uint32_t queue_mb, Maker &&make_logger) {
     }
 }
 
+struct NullLogLine {
+    template <typename T>
+    NullLogLine &operator<<(const T &) noexcept {
+        return *this;
+    }
+};
+
 struct LogVoidify {
     void operator&(const NanoLogLine &line) const {
         get_tls_buffer().push(line.buffer(), line.bytes_used());
     }
+    void operator&(const NullLogLine &) const noexcept {}
 };
 
 }  // namespace detail
@@ -1082,7 +1110,9 @@ inline void set_log_level(LogLevel level) {
 }
 
 inline bool is_logged(LogLevel level) {
-    return static_cast<uint8_t>(level) >= detail::g_state.effective_level.load(std::memory_order_relaxed);
+    const auto lvl = static_cast<uint8_t>(level);
+    return lvl < static_cast<uint8_t>(LogLevel::OFF) &&
+           lvl >= detail::g_state.effective_level.load(std::memory_order_relaxed);
 }
 
 namespace detail {
@@ -1106,10 +1136,6 @@ inline LifetimeGuard g_lifetime_guard;
                                          return &site;                                                        \
                                      }(__func__))
 
-#define LOG_INFO NANO_LOG(nanolog::LogLevel::INFO)
-#define LOG_WARN NANO_LOG(nanolog::LogLevel::WARN)
-#define LOG_CRIT NANO_LOG(nanolog::LogLevel::CRIT)
-
 #define NANO_LOG_FMT(LEVEL, FMT, ...)                                                                        \
     do {                                                                                                     \
         if (nanolog::is_logged(LEVEL)) {                                                                     \
@@ -1131,9 +1157,62 @@ inline LifetimeGuard g_lifetime_guard;
         }                                                                                                    \
     } while (0)
 
+#ifdef _MSC_VER
+#define NANO_LOG_DISABLED                                                                                     \
+    __pragma(warning(suppress : 4127)) true                                                                   \
+        ? (void)0                                                                                             \
+        : nanolog::detail::LogVoidify() & nanolog::detail::NullLogLine()
+#else
+#define NANO_LOG_DISABLED true ? (void)0 : nanolog::detail::LogVoidify() & nanolog::detail::NullLogLine()
+#endif
+
+#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_TRACE
+#define LOG_TRACE NANO_LOG(nanolog::LogLevel::TRACE)
+#define LOG_TRACE_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::TRACE, FMT __VA_OPT__(, ) __VA_ARGS__)
+#else
+#define LOG_TRACE NANO_LOG_DISABLED
+#define LOG_TRACE_FMT(FMT, ...) ((void)0)
+#endif
+
+#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_DEBUG
+#define LOG_DEBUG NANO_LOG(nanolog::LogLevel::DEBUG)
+#define LOG_DEBUG_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::DEBUG, FMT __VA_OPT__(, ) __VA_ARGS__)
+#else
+#define LOG_DEBUG NANO_LOG_DISABLED
+#define LOG_DEBUG_FMT(FMT, ...) ((void)0)
+#endif
+
+#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_INFO
+#define LOG_INFO NANO_LOG(nanolog::LogLevel::INFO)
 #define LOG_INFO_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::INFO, FMT __VA_OPT__(, ) __VA_ARGS__)
+#else
+#define LOG_INFO NANO_LOG_DISABLED
+#define LOG_INFO_FMT(FMT, ...) ((void)0)
+#endif
+
+#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_WARN
+#define LOG_WARN NANO_LOG(nanolog::LogLevel::WARN)
 #define LOG_WARN_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::WARN, FMT __VA_OPT__(, ) __VA_ARGS__)
+#else
+#define LOG_WARN NANO_LOG_DISABLED
+#define LOG_WARN_FMT(FMT, ...) ((void)0)
+#endif
+
+#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_ERROR
+#define LOG_ERROR NANO_LOG(nanolog::LogLevel::ERR)
+#define LOG_ERROR_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::ERR, FMT __VA_OPT__(, ) __VA_ARGS__)
+#else
+#define LOG_ERROR NANO_LOG_DISABLED
+#define LOG_ERROR_FMT(FMT, ...) ((void)0)
+#endif
+
+#if NANOLOG_ACTIVE_LEVEL <= NANOLOG_LEVEL_CRIT
+#define LOG_CRIT NANO_LOG(nanolog::LogLevel::CRIT)
 #define LOG_CRIT_FMT(FMT, ...) NANO_LOG_FMT(nanolog::LogLevel::CRIT, FMT __VA_OPT__(, ) __VA_ARGS__)
+#else
+#define LOG_CRIT NANO_LOG_DISABLED
+#define LOG_CRIT_FMT(FMT, ...) ((void)0)
+#endif
 
 #ifdef _MSC_VER
 #pragma warning(pop)

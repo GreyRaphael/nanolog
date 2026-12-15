@@ -267,6 +267,51 @@ void test_restart_resume_no_overwrite() {
     std::cout << "test_restart_resume_no_overwrite pass!\n";
 }
 
+void test_all_log_levels() {
+    TempDirGuard guard("nanolog_test_levels");
+    nanolog::set_log_level(nanolog::LogLevel::TRACE);
+    nanolog::initialize(guard.dir.string(), "levels", 10, 2, 1);
+
+    LOG_TRACE << "stream_trace";
+    LOG_DEBUG << "stream_debug";
+    LOG_INFO << "stream_info";
+    LOG_WARN << "stream_warn";
+    LOG_ERROR << "stream_error";
+    LOG_CRIT << "stream_crit";
+
+    LOG_TRACE_FMT("fmt_trace {}", 1);
+    LOG_DEBUG_FMT("fmt_debug {}", 2);
+    LOG_INFO_FMT("fmt_info {}", 3);
+    LOG_WARN_FMT("fmt_warn {}", 4);
+    LOG_ERROR_FMT("fmt_error {}", 5);
+    LOG_CRIT_FMT("fmt_crit {}", 6);
+
+    nanolog::set_log_level(nanolog::LogLevel::ERR);
+    LOG_WARN_FMT("filtered_warn");
+    LOG_ERROR_FMT("kept_error");
+
+    nanolog::set_log_level(nanolog::LogLevel::OFF);
+    LOG_CRIT << "filtered_crit_by_off";
+    LOG_CRIT_FMT("filtered_crit_fmt_by_off");
+
+    nanolog::shutdown();
+    // 恢复默认 INFO 以免影响后续测试
+    nanolog::set_log_level(nanolog::LogLevel::INFO);
+
+    std::string content = read_all(guard.dir / "levels.1.txt");
+    TEST_CHECK(count_lines(content) == 13);
+    TEST_CHECK(content.find("[TRACE]") != std::string::npos && content.find("stream_trace") != std::string::npos);
+    TEST_CHECK(content.find("[DEBUG]") != std::string::npos && content.find("stream_debug") != std::string::npos);
+    TEST_CHECK(content.find("[INFO]") != std::string::npos && content.find("fmt_info 3") != std::string::npos);
+    TEST_CHECK(content.find("[WARN]") != std::string::npos && content.find("fmt_warn 4") != std::string::npos);
+    TEST_CHECK(content.find("[ERROR]") != std::string::npos && content.find("kept_error") != std::string::npos);
+    TEST_CHECK(content.find("[CRIT]") != std::string::npos && content.find("fmt_crit 6") != std::string::npos);
+    TEST_CHECK(content.find("filtered_warn") == std::string::npos);
+    TEST_CHECK(content.find("filtered_crit_by_off") == std::string::npos);
+    TEST_CHECK(content.find("filtered_crit_fmt_by_off") == std::string::npos);
+    std::cout << "test_all_log_levels pass!\n";
+}
+
 void test_timestamp_and_float_format() {
     TempDirGuard guard("nanolog_test_fmt");
     nanolog::initialize(guard.dir.string(), "fmt", 10, 3, 1);
@@ -546,6 +591,7 @@ int main() {
     test_short_lived_threads_no_loss();
     test_roll_real_bytes();
     test_restart_resume_no_overwrite();
+    test_all_log_levels();
     test_timestamp_and_float_format();
     test_fmt_macro();
     test_reentrant_and_exception_recovery();
