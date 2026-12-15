@@ -64,7 +64,8 @@ void test_types_and_truncation() {
     std::string dyn_str = "std_string_val";
     std::string_view sv = "sv_val";
     std::string_view empty_sv = "";
-    std::string long_str(1024, 'A');
+    std::string long_4k(4096, 'L');
+    std::string huge_70k(70 * 1024, 'H');
 
     LOG_INFO << true << false << 'Z'
              << static_cast<int8_t>(-8) << static_cast<uint8_t>(250)
@@ -77,7 +78,8 @@ void test_types_and_truncation() {
     LOG_INFO << static_cast<const void*>(&x) << static_cast<const void*>(nullptr)
              << &x << nullptr << null_cstr << mut_buf << dyn_str << sv << empty_sv;
 
-    LOG_INFO << "long_prefix" << long_str;
+    LOG_INFO << "long_4k_ok" << long_4k;
+    LOG_INFO << "huge_70k_trunc" << huge_70k;
     LOG_INFO << "after_long" << 777;
 
     const bool branch_cond = true;
@@ -90,10 +92,12 @@ void test_types_and_truncation() {
 
     nanolog::flush();
     std::string content = read_all(guard.dir / "types.1.txt");
-    TEST_CHECK(count_lines(content) == 7);
+    TEST_CHECK(count_lines(content) == 8);
     TEST_CHECK(content.find("true false Z -8 250 -1600 65000 -320000 320000 123456789 987654321 -9223372036854775000 18446744073709550000") != std::string::npos);
     TEST_CHECK(content.find("3.1415926535") != std::string::npos);
     TEST_CHECK(content.find("nullptr (null) mut_cstr std_string_val sv_val") != std::string::npos);
+    TEST_CHECK(content.find(long_4k) != std::string::npos);
+    TEST_CHECK(content.find("huge_70k_trunc ") != std::string::npos);
     TEST_CHECK(content.find("...") != std::string::npos);
     TEST_CHECK(content.find("after_long 777") != std::string::npos);
     TEST_CHECK(content.find("if_branch_ok") != std::string::npos);
@@ -352,13 +356,15 @@ void test_fmt_macro() {
     char mut_str[] = "mut_fmt";
     std::string dyn = "dyn_fmt";
     std::string_view sv = "sv_fmt";
-    std::string long_s(1024, 'B');
+    std::string long_4k(4096, 'B');
+    std::string huge_70k(70 * 1024, 'C');
 
     LOG_INFO_FMT("plain {{}}");
     LOG_INFO_FMT("mix i={} f={:.2f} b={} s={} mut={} sv={} null={} ptr={}",
                  42, 3.14159, true, dyn, mut_str, sv, null_p, &x);
     LOG_WARN_FMT("ptr_null={}", nullptr);
-    LOG_CRIT_FMT("long={}", long_s);
+    LOG_CRIT_FMT("long4k={}", long_4k);
+    LOG_CRIT_FMT("huge70k={}", huge_70k);
 
     const bool branch_cond = true;
     if (branch_cond)
@@ -368,11 +374,12 @@ void test_fmt_macro() {
 
     nanolog::shutdown();
     std::string content = read_all(guard.dir / "fmt_macro.1.txt");
-    TEST_CHECK(count_lines(content) == 5);
+    TEST_CHECK(count_lines(content) == 6);
     TEST_CHECK(content.find("plain {}") != std::string::npos);
     TEST_CHECK(content.find("mix i=42 f=3.14 b=true s=dyn_fmt mut=mut_fmt sv=sv_fmt null=(null) ptr=0x") != std::string::npos);
     TEST_CHECK(content.find("ptr_null=0x0") != std::string::npos);
-    TEST_CHECK(content.find("long=BBB") != std::string::npos);
+    TEST_CHECK(content.find("long4k=" + long_4k) != std::string::npos);
+    TEST_CHECK(content.find("huge70k=CCC") != std::string::npos);
     TEST_CHECK(content.find("...") != std::string::npos);
     TEST_CHECK(content.find("branch_fmt 7") != std::string::npos);
     std::cout << "test_fmt_macro pass!\n";
@@ -431,7 +438,47 @@ void test_dropped_count_on_full_queue() {
     nanolog::shutdown();
     const uint64_t dropped = nanolog::dropped_count();
     TEST_CHECK(dropped == 20);
+    std::string content = read_all(guard.dir / "drop.1.txt");
+    TEST_CHECK(content.find("[WARN][nanolog] dropped 20 log messages (total: 20)") != std::string::npos);
     std::cout << "test_dropped_count_on_full_queue pass! dropped=" << dropped << "\n";
+}
+
+void test_overflow_block_policy() {
+    TempDirGuard guard("nanolog_test_block");
+    nanolog::set_overflow_policy(nanolog::OverflowPolicy::BLOCK);
+    TEST_CHECK(nanolog::overflow_policy() == nanolog::OverflowPolicy::BLOCK);
+
+    // 1MB 队列 + 每条 ~2KB，4 线程共写 ~8MB，必定打满队列并阻塞等待消费者腾空，实现零丢失
+    nanolog::initialize(guard.dir.string(), "block", 32, 2, 1);
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 1000;
+    std::vector<std::thread> ths;
+    ths.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        ths.emplace_back([t] {
+            std::string pad(2000, static_cast<char>('A' + t));
+            for (int i = 0; i < kPerThread; ++i) {
+                LOG_INFO_FMT("blk {} {} {}", t, i, pad);
+            }
+        });
+    }
+    for (auto& th : ths) th.join();
+    nanolog::shutdown();
+
+    TEST_CHECK(nanolog::dropped_count() == 0);
+    std::string content = read_all(guard.dir / "block.1.txt");
+    TEST_CHECK(count_lines(content) == static_cast<size_t>(kThreads * kPerThread));
+
+    // 同时验证 queue_mb = 0 在 BLOCK 模式下因 max_payload_size() == 0 不会死锁
+    TempDirGuard guard0("nanolog_test_block_zero");
+    nanolog::initialize(guard0.dir.string(), "blk0", 10, 2, 0);
+    LOG_INFO_FMT("too_big_for_tiny_queue {}", 1);
+    nanolog::shutdown();
+    TEST_CHECK(nanolog::dropped_count() == 1);
+
+    nanolog::set_overflow_policy(nanolog::OverflowPolicy::DROP);
+    TEST_CHECK(nanolog::overflow_policy() == nanolog::OverflowPolicy::DROP);
+    std::cout << "test_overflow_block_policy pass!\n";
 }
 
 void test_roll_zero_and_unwritable_dir() {
@@ -596,6 +643,7 @@ int main() {
     test_fmt_macro();
     test_reentrant_and_exception_recovery();
     test_dropped_count_on_full_queue();
+    test_overflow_block_policy();
     test_roll_zero_and_unwritable_dir();
     test_multi_queue_timestamp_merge();
     bench_throughput_and_latency();

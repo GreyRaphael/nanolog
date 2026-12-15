@@ -62,8 +62,11 @@ enum class LogLevel : uint8_t {
     OFF = NANOLOG_LEVEL_OFF
 };
 
-// 单条日志最大长度
+enum class OverflowPolicy : uint8_t { DROP, BLOCK };
+
+// 热路径栈上缓冲大小与动态扩容最大单条日志长度
 constexpr size_t MAX_LOG_LINE_SIZE = 512;
+constexpr size_t MAX_DYNAMIC_LOG_LINE_SIZE = 64 * 1024;
 
 namespace detail {
 
@@ -200,34 +203,44 @@ template <typename... Args>
 consteval void validate_fmt(std::format_string<decoded_arg_t<Args>...>) {}
 
 template <typename T>
-inline void encode_fmt_one(char *&dst, const char *end, const T &arg) {
+inline auto normalize_fmt_arg(const T &arg) {
     using Traits = FmtArgTraits<T>;
     using Decayed = typename Traits::Decayed;
-    const size_t avail = static_cast<size_t>(end - dst);
     if constexpr (Traits::is_string) {
-        std::string_view sv;
         if constexpr (std::is_array_v<T>) {
-            sv = std::string_view(arg);
+            return std::string_view(arg);
         } else if constexpr (std::is_same_v<Decayed, const char *> || std::is_same_v<Decayed, char *>) {
             const char *p = arg;
-            sv = p ? std::string_view(p) : std::string_view("(null)");
+            return p ? std::string_view(p) : std::string_view("(null)");
         } else {
-            sv = arg;
+            return std::string_view(arg);
         }
-        dst += write_len_prefixed_str(dst, avail, sv);
     } else if constexpr (Traits::is_ptr) {
-        const void *ptr = arg;
-        if (avail >= sizeof(ptr)) {
-            std::memcpy(dst, &ptr, sizeof(ptr));
-            dst += sizeof(ptr);
-        }
+        return static_cast<const void *>(arg);
     } else {
         static_assert(std::is_trivially_copyable_v<Decayed>,
                       "LOG_*_FMT argument must be trivially copyable or string");
-        if (avail >= sizeof(Decayed)) {
-            std::memcpy(dst, &arg, sizeof(Decayed));
-            dst += sizeof(Decayed);
-        }
+        return arg;
+    }
+}
+
+template <typename Norm>
+inline size_t fmt_encoded_size(const Norm &val) {
+    if constexpr (std::is_same_v<Norm, std::string_view>) {
+        return sizeof(uint16_t) + std::min<size_t>(val.size(), 0xFFFFu);
+    } else {
+        return sizeof(Norm);
+    }
+}
+
+template <typename Norm>
+inline void write_fmt_norm(char *&dst, const char *end, const Norm &val) {
+    const size_t avail = static_cast<size_t>(end - dst);
+    if constexpr (std::is_same_v<Norm, std::string_view>) {
+        dst += write_len_prefixed_str(dst, avail, val);
+    } else if (avail >= sizeof(Norm)) {
+        std::memcpy(dst, &val, sizeof(Norm));
+        dst += sizeof(Norm);
     }
 }
 
@@ -329,6 +342,14 @@ class SPSCVarQueueHeap {
 
     void commit_read() {
         c_shared.read_idx.store(c.read_idx_cache, std::memory_order_release);
+    }
+
+    uint32_t max_payload_size() const {
+        if (blk_cnt <= 2) return 0;
+        const uint32_t max_blks = blk_cnt / 2 - 1;
+        if (max_blks == 0) return 0;
+        const uint32_t bytes = max_blks * BLK_SIZE;
+        return (bytes > sizeof(MsgHeader)) ? (bytes - static_cast<uint32_t>(sizeof(MsgHeader))) : 0;
     }
 
    private:
@@ -513,8 +534,11 @@ class NanoLogLine {
     }
 
    private:
-    size_t m_bytes_used;
-    char m_buf[MAX_LOG_LINE_SIZE];
+    size_t m_bytes_used = 0;
+    size_t m_cap = MAX_LOG_LINE_SIZE;
+    std::unique_ptr<char[]> m_heap_buf;
+    char *m_buf = m_stack_buf;
+    char m_stack_buf[MAX_LOG_LINE_SIZE];
 
     template <typename T>
     static constexpr uint8_t get_type_id() {
@@ -529,7 +553,7 @@ class NanoLogLine {
 
     template <typename T>
     void encode_with_id(T arg) {
-        if (!has_space(sizeof(T) + 1)) return;
+        if (!ensure_space(sizeof(T) + 1)) return;
         *reinterpret_cast<uint8_t *>(curr()) = get_type_id<T>();
         m_bytes_used++;
         std::memcpy(curr(), &arg, sizeof(T));
@@ -538,13 +562,26 @@ class NanoLogLine {
 
     void encode_string(std::string_view sv) {
         constexpr size_t kStrMetaSize = 1 + sizeof(uint16_t);
-        if (!has_space(kStrMetaSize)) return;
+        (void)ensure_space(kStrMetaSize + sv.size());
+        if (m_bytes_used + kStrMetaSize > m_cap) return;
         *reinterpret_cast<uint8_t *>(curr()) = get_type_id<const char *>();
         m_bytes_used++;
-        m_bytes_used += write_len_prefixed_str(curr(), MAX_LOG_LINE_SIZE - m_bytes_used, sv);
+        m_bytes_used += write_len_prefixed_str(curr(), m_cap - m_bytes_used, sv);
     }
 
-    bool has_space(size_t size) const { return m_bytes_used + size <= MAX_LOG_LINE_SIZE; }
+    bool ensure_space(size_t needed) {
+        if (m_bytes_used + needed <= m_cap) [[likely]] return true;
+        if (m_cap >= MAX_DYNAMIC_LOG_LINE_SIZE) return false;
+
+        const size_t target = std::min(std::max(m_cap * 2, m_bytes_used + needed), MAX_DYNAMIC_LOG_LINE_SIZE);
+        auto next = std::make_unique<char[]>(target);
+        std::memcpy(next.get(), m_buf, m_bytes_used);
+        m_heap_buf = std::move(next);
+        m_buf = m_heap_buf.get();
+        m_cap = target;
+        return m_bytes_used + needed <= m_cap;
+    }
+
     char *curr() { return m_buf + m_bytes_used; }
 
     template <size_t I>
@@ -629,6 +666,32 @@ class FileWriter {
     void write(std::string_view tid_str, const char *data, size_t size) {
         if (!m_fp) return;
         NanoLogLine::format_to(m_buf, m_ts_cache, tid_str, data, size);
+        commit_buf_line();
+    }
+
+    void write_drop_warning(uint64_t delta, uint64_t total) {
+        if (!m_fp) return;
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+        m_ts_cache.append(m_buf, now_ns);
+        m_buf.append("[WARN][nanolog] dropped ");
+        append_arithmetic(m_buf, delta);
+        m_buf.append(" log messages (total: ");
+        append_arithmetic(m_buf, total);
+        m_buf.append(")\n");
+        commit_buf_line();
+    }
+
+    void flush() {
+        drain_buf();
+        if (m_fp) {
+            std::fflush(m_fp);
+        }
+    }
+
+   private:
+    void commit_buf_line() {
         if (m_is_console) {
             if (m_buf.size() >= kBatchBufSize) drain_buf();
             return;
@@ -640,15 +703,6 @@ class FileWriter {
             drain_buf();
         }
     }
-
-    void flush() {
-        drain_buf();
-        if (m_fp) {
-            std::fflush(m_fp);
-        }
-    }
-
-   private:
     std::filesystem::path file_path_for(uint32_t num) const {
         std::filesystem::path path = m_base_path;
         path += "." + std::to_string(num) + ".txt";
@@ -744,13 +798,16 @@ class FileWriter {
 
 class NanoLogger {
    public:
-    NanoLogger(std::string dir, std::string name, uint32_t roll_mb, uint32_t max_files)
+    NanoLogger(std::string dir, std::string name, uint32_t roll_mb, uint32_t max_files,
+               std::atomic<uint64_t> *dropped_counter = nullptr)
         : m_state(State::READY),
           m_writer(std::move(dir), std::move(name), roll_mb, max_files),
+          m_dropped_counter(dropped_counter),
           m_thread(&NanoLogger::worker, this) {}
 
-    NanoLogger()
+    explicit NanoLogger(std::atomic<uint64_t> *dropped_counter = nullptr)
         : m_state(State::READY),
+          m_dropped_counter(dropped_counter),
           m_thread(&NanoLogger::worker, this) {}
 
     ~NanoLogger() { stop(); }
@@ -911,6 +968,14 @@ class NanoLogger {
                 reclaim_dead_queues();
             }
 
+            const uint64_t total_dropped = m_dropped_counter ? m_dropped_counter->load(std::memory_order_relaxed) : 0;
+            if (total_dropped > m_last_reported_dropped) {
+                const uint64_t delta = total_dropped - m_last_reported_dropped;
+                m_last_reported_dropped = total_dropped;
+                m_writer.write_drop_warning(delta, total_dropped);
+                did_work = true;
+            }
+
             if (did_work) m_writer.flush();
         } while ((more && m_state.load(std::memory_order_acquire) == State::READY) || (drain && did_work));
     }
@@ -922,6 +987,8 @@ class NanoLogger {
     std::vector<std::shared_ptr<ThreadQueue>> m_local_queues;
     std::vector<uint8_t> m_touched;
     std::atomic<bool> m_has_pending{false};
+    std::atomic<uint64_t> *m_dropped_counter = nullptr;
+    uint64_t m_last_reported_dropped = 0;
     std::once_flag m_stop_once;
     alignas(kCacheLineSize) std::atomic<bool> m_has_work{false};
     alignas(kCacheLineSize) std::atomic<uint64_t> m_flush_req{0};
@@ -935,6 +1002,7 @@ struct GlobalState {
     std::atomic<uint64_t> generation{0};
     std::atomic<uint8_t> configured_level{static_cast<uint8_t>(LogLevel::INFO)};
     std::atomic<uint8_t> effective_level{0xFF};
+    std::atomic<uint8_t> overflow_policy{static_cast<uint8_t>(OverflowPolicy::DROP)};
     std::atomic<uint64_t> dropped_count{0};
     std::atomic<uint32_t> thread_queue_size{16 * 1024 * 1024};
 };
@@ -964,12 +1032,34 @@ class ThreadBuffer {
             sync_logger();
         }
         if (!m_logger || !m_tq) return nullptr;
+
         char *slot = m_tq->ring.reserve(max_bytes);
-        if (!slot) {
+        if (slot) [[likely]] {
+            return slot;
+        }
+
+        if (max_bytes > m_tq->ring.max_payload_size() ||
+            static_cast<OverflowPolicy>(g_state.overflow_policy.load(std::memory_order_acquire)) != OverflowPolicy::BLOCK) {
             g_state.dropped_count.fetch_add(1, std::memory_order_relaxed);
+            m_logger->notify_work();
             return nullptr;
         }
-        return slot;
+
+        for (;;) {
+            if (g_state.generation.load(std::memory_order_acquire) != m_gen) {
+                sync_logger();
+                if (!m_logger || !m_tq) return nullptr;
+            }
+            m_logger->notify_work();
+            std::this_thread::yield();
+            slot = m_tq->ring.reserve(max_bytes);
+            if (slot) return slot;
+            if (static_cast<OverflowPolicy>(g_state.overflow_policy.load(std::memory_order_acquire)) != OverflowPolicy::BLOCK) {
+                g_state.dropped_count.fetch_add(1, std::memory_order_relaxed);
+                m_logger->notify_work();
+                return nullptr;
+            }
+        }
     }
 
     void commit(uint32_t actual_bytes) {
@@ -1016,18 +1106,26 @@ inline ThreadBuffer &get_tls_buffer() {
 template <typename... Args>
 inline void log_fmt(const LogSite *site, const Args &...args) {
     ThreadBuffer &tb = get_tls_buffer();
-    char *dst = tb.reserve(static_cast<uint32_t>(MAX_LOG_LINE_SIZE));
-    if (!dst) return;
-
-    write_log_header(dst, site);
-    char *cursor = dst + sizeof(LogHeader);
-    const char *end = dst + MAX_LOG_LINE_SIZE;
-    if constexpr (sizeof...(Args) > 0) {
-        (encode_fmt_one(cursor, end, args), ...);
+    if constexpr (sizeof...(Args) == 0) {
+        char *dst = tb.reserve(static_cast<uint32_t>(sizeof(LogHeader)));
+        if (!dst) return;
+        write_log_header(dst, site);
+        tb.commit(static_cast<uint32_t>(sizeof(LogHeader)));
     } else {
-        (void)end;
+        auto norm_args = std::tuple<decoded_arg_t<Args>...>{normalize_fmt_arg(args)...};
+        size_t payload_size = sizeof(LogHeader);
+        std::apply([&](const auto &...v) { ((payload_size += fmt_encoded_size(v)), ...); }, norm_args);
+        const uint32_t reserve_bytes = static_cast<uint32_t>(std::min(payload_size, MAX_DYNAMIC_LOG_LINE_SIZE));
+
+        char *dst = tb.reserve(reserve_bytes);
+        if (!dst) return;
+
+        write_log_header(dst, site);
+        char *cursor = dst + sizeof(LogHeader);
+        const char *end = dst + reserve_bytes;
+        std::apply([&](const auto &...v) { (write_fmt_norm(cursor, end, v), ...); }, norm_args);
+        tb.commit(static_cast<uint32_t>(cursor - dst));
     }
-    tb.commit(static_cast<uint32_t>(cursor - dst));
 }
 
 template <typename Maker>
@@ -1067,13 +1165,14 @@ struct LogVoidify {
 
 inline void initialize(std::string dir, std::string name, uint32_t roll_mb, uint32_t max_files, uint32_t queue_mb = 16) {
     detail::reinit_logger(queue_mb, [&] {
-        return std::make_shared<detail::NanoLogger>(std::move(dir), std::move(name), roll_mb, max_files);
+        return std::make_shared<detail::NanoLogger>(
+            std::move(dir), std::move(name), roll_mb, max_files, &detail::g_state.dropped_count);
     });
 }
 
 inline void initialize(uint32_t queue_mb = 16) {
     detail::reinit_logger(queue_mb, [] {
-        return std::make_shared<detail::NanoLogger>();
+        return std::make_shared<detail::NanoLogger>(&detail::g_state.dropped_count);
     });
 }
 
@@ -1098,6 +1197,14 @@ inline void shutdown() {
 
 inline uint64_t dropped_count() {
     return detail::g_state.dropped_count.load(std::memory_order_relaxed);
+}
+
+inline void set_overflow_policy(OverflowPolicy policy) {
+    detail::g_state.overflow_policy.store(static_cast<uint8_t>(policy), std::memory_order_release);
+}
+
+inline OverflowPolicy overflow_policy() {
+    return static_cast<OverflowPolicy>(detail::g_state.overflow_policy.load(std::memory_order_acquire));
 }
 
 inline void set_log_level(LogLevel level) {
