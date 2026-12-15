@@ -2,10 +2,10 @@
 
 ## features
 
-1. head-only, just use `nanolog.hpp`
-2. c++20 support
+1. header-only, just use `nanolog.hpp`
+2. c++20 support (`LOG_INFO` stream style & `LOG_INFO_FMT` compile-time `std::format` style)
 3. cross-platform: Linux & Windows tested
-4. log file rotating
+4. log file rotating, explicit `flush()` / `shutdown()` & `dropped_count()`
 
 Based on [NanoLog](https://github.com/Iyengar111/NanoLog) and [nanolog](https://github.com/qicosmos/nanolog)
 
@@ -17,13 +17,16 @@ Based on [NanoLog](https://github.com/Iyengar111/NanoLog) and [nanolog](https://
 int main() {
     nanolog::initialize(
         "log",   // log_directory
-        "main",  // log _file_name
+        "main",  // log_file_name
         1,       // log_file_roll_size_mb
         3,       // max_files
-        10);     // queue sie in mb
+        10);     // queue size in mb
     for (auto i = 0; i < 4e4; ++i) {
         LOG_INFO << "hello" << i << "world" << 10.1 * i << 'x';
+        LOG_INFO_FMT("hello {} world {:.2f}", i, 10.1 * i);
     }
+    nanolog::flush();
+    nanolog::shutdown();
 }
 ```
 
